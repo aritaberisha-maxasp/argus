@@ -40,15 +40,15 @@ Things that must be done before ARGUS works on the real accounts mailbox, the re
   Without Python, this shows at least whether Wise accepts the time format (put in a time from the last hour):
 
   ```bash
-  curl -s -H "Authorization: Bearer $WISE_SANDBOX_TOKEN" \
+  curl -s -w '\nHTTP %{http_code}\n' -H "Authorization: Bearer $WISE_SANDBOX_TOKEN" \
     "https://api.wise-sandbox.com/v1/rates?source=USD&target=EUR&time=2026-11-26T19:03:12"
   ```
 
-  **A good answer.** The script prints two lines. The first is Wise's answer with one rate, shaped like `{'rate': 0.94, 'source': 'USD', 'target': 'EUR', 'time': '2026-11-26T19:00:00+0000'}` (the sandbox rate need not be the real one). The second starts with `ARGUS reads rate`, with a time at most an hour before the time asked for. curl prints the same answer as a list in brackets.
+  **A good answer.** The script prints two lines. The first is Wise's answer with one rate, shaped like `{'rate': 0.94, 'source': 'USD', 'target': 'EUR', 'time': '2026-11-26T19:00:00+0000'}` (the sandbox rate need not be the real one). The second starts with `ARGUS reads rate`, with a time at most an hour before the time asked for. curl prints the same answer as a list in brackets, then `HTTP 200`.
 
   **If it fails.** No invoice in another currency than EUR goes live until a fix is merged and this check passes. Until then such invoices only wait after the first approval; nothing is paid or booked wrong.
   - `failed with 401`: the token is wrong or expired. Get a new sandbox token and try again; this says nothing about ARGUS yet.
-  - `failed with 400` (or any other 4xx): Wise refuses the time format. Try the curl call with `2026-11-26T19:03:12+0000`, `2026-11-26T19:03:12Z` and `2026-11-26T19:03`, and note which one Wise answers. A developer then changes `wise_time` in `src/argus/intake/approvals.py` to that format, with a test, and this check runs again.
+  - `failed with 400` (or any other 4xx): Wise refuses the time format. Try the curl call with `2026-11-26T19:03:12%2B0000`, `2026-11-26T19:03:12Z` and `2026-11-26T19:03`, and note which one Wise answers. In a typed URL the `+` of `+0000` must be written as `%2B`, or Wise gets a space instead. ARGUS's own client encodes it by itself, so `wise_time` uses the plain `+0000`. A developer then changes `wise_time` in `src/argus/intake/approvals.py` to that format, with a test, and this check runs again.
   - `RateUnreadable` (Wise answered, but ARGUS cannot use the answer): the answer has another shape or time than ARGUS expects. A developer changes `_rate_of` in the same file to read it, with a test that uses the answer Wise really gave (without any account detail), and this check runs again.
 
   Note the result as a comment on #39 (or the go live issue that follows it): date, the time format sent and whether Wise answered, never the token. Then tick this item.
