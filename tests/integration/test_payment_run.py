@@ -606,3 +606,18 @@ def test_building_a_run_calls_nothing_outside(
     assert result.failed == 0
     assert result.built is not None
     assert why_of(result.built, case_id) == "taken:overdue"
+
+
+def test_a_person_cannot_put_a_case_straight_into_a_run(app: Engine, vendor: str) -> None:
+    """Compliance review of PR 222: a person's add needs their choice and reason (PY-10)."""
+    case_id = booked(app, vendor, due=date(2099, 1, 1))
+    built = build(app, fresh_run())
+    with (
+        pytest.raises(CaseRuleBroken, match="only with a choice and a reason"),
+        unit_of_work(app, BENJAMIN) as db,
+    ):
+        db.execute(
+            text("insert into payment_run_item (run_id, case_id, reason) values (:r, :c, 'due')"),
+            {"r": built.run_id, "c": case_id},
+        )
+    assert status_of(app, case_id) is S.BOOKED

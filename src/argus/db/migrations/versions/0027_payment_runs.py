@@ -13,7 +13,8 @@ payment, and nothing calls Wise (NF-04).
   removed.
 - ``payment_run_item``: one row per case taken into a run, with why (due, discount, overdue,
   reminder, no due date, credit note, added by hand) and the due and discount dates it was
-  taken on. Inserting the row is what moves the case from Booked to In payment run, in the same
+  taken on. Only a job inserts one; a person's add goes in only through their choice and its
+  reason. Inserting the row is what moves the case from Booked to In payment run, in the same
   statement. The database refuses it when the case is not a Booked incoming invoice or credit
   note, is held back, is paid by direct debit (the case's own flag or the vendor's flag in the
   approver table, the same check as the pool of #46), or the run was already handed over. A
@@ -25,8 +26,8 @@ payment, and nothing calls Wise (NF-04).
   a choice (a ``user:`` actor with a name); a job never does. The database records who, the
   person's name and sign in address at that moment (ADR 0008), and when. Inserting the row is
   what changes the case: ``payment_hold`` on ``invoice_case`` now only changes together with
-  such a row in the same transaction. Which role may choose (finance and admin, never an
-  approver) is checked by the page.
+  such a row in the same transaction. Only finance may choose (never admin, never an
+  approver); the page checks the role.
 - **The vendor flag in the guard** (review notes of PR 219): moving a case into In payment run
   is now also refused when its vendor is flagged for direct debit in the approver table, not
   only for the case's own flags (0002).
@@ -223,6 +224,12 @@ begin
       raise exception 'case % in payment run % cannot change here', old.case_id, old.run_id;
     end if;
     return new;
+  end if;
+  -- A job builds the run. A person only adds a case by hand, through their choice and its
+  -- reason (payment_choice_apply), never straight into a run (compliance review of PR 222).
+  if a[1] <> 'system' and (new.reason <> 'added_by_hand' or new.choice_id is null) then
+    raise exception 'a person adds case % to a payment run only with a choice and a reason',
+      new.case_id;
   end if;
   select * into r from payment_run where id = new.run_id;
   select * into c from invoice_case where id = new.case_id for update;
