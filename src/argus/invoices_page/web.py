@@ -352,8 +352,6 @@ def install_invoices_page(app: FastAPI, engine: Callable[[], Engine]) -> None:
         try:
             with unit_of_work(engine(), user.actor) as db:
                 choice_id = make_choice(db, case_id, form.choice, form.reason)
-            with unit_of_work(engine(), user.actor) as db:
-                _read_only(db)
                 row = case_row(db, case_id)
         except BadChoice as problem:
             return _json({"problem": str(problem)}, status.HTTP_422_UNPROCESSABLE_ENTITY)
