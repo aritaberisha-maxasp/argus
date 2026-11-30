@@ -16,7 +16,31 @@ Requirement coverage is in [coverage.md](coverage.md). Open business questions a
 
 Sizes: S is about one night, M is two or three nights. Nothing is L.
 
-## Sprint 5 (23 to 29 Nov 2026, approved by Arita on 23 Nov)
+## Sprint 6 (30 Nov to 6 Dec 2026, approved by Arita on 30 Nov)
+
+**Sprint goal:** an approved invoice is booked in DATEV on the assumed DATEV answers and then waits in the payment pool for the right run date, while ARGUS still cannot pay anything.
+
+Ranks 1 to 6 are core, 7 to 11 are stretch. #46 and #47 are one stack: #47 is built on #46's branch (Sprint 5 retro item 2). #215 is Sprint 5 retro item 1, #216 part of item 5. #206 and #216 depend on no PR, so the sprint always has something to start (retro item 4). #42, #45 and #44 are in the milestone without `status:ready` until the PO has refined them. Arita answered all three planning questions with yes on 30 Nov: an e-invoice that says direct debit keeps the invoice out of the pool (#46), the PY-04 line is the hand over date (#47), and "escalated" shows as built in PR 212 (#40).
+
+| Rank | Issue | Story | Requirement IDs | Size | Depends on | Stretch |
+|---|---|---|---|---|---|---|
+| 1 | [#41](https://github.com/aritaberisha-maxasp/argus/issues/41) | Book approved invoices in DATEV automatically, on the assumed DATEV answers (carry over) | BK-01, BK-02, BK-03, BK-06, BK-07 | M | PR 210 (#39) on main |  |
+| 2 | [#46](https://github.com/aritaberisha-maxasp/argus/issues/46) | Collect booked invoices in the payment pool and know the run dates | PY-01, PY-02, PY-03, PY-13 | S | nothing (#22, #34 done) |  |
+| 3 | [#197](https://github.com/aritaberisha-maxasp/argus/issues/197) | Make queue page error text stand out and give "values to check" a short name | EX-01 | S | best after PRs 209, 210, 212 merge |  |
+| 4 | [#211](https://github.com/aritaberisha-maxasp/argus/issues/211) | Show finance when the Wise rate for a foreign currency invoice does not come | EX-01, EX-02, EX-03, AP-09, NF-01 | S | PR 210 (#39) on main |  |
+| 5 | [#47](https://github.com/aritaberisha-maxasp/argus/issues/47) | Choose which invoices go into each payment run | PY-04, PY-05, PY-06, PY-10, PY-13 | M | #46, same stack |  |
+| 6 | [#215](https://github.com/aritaberisha-maxasp/argus/issues/215) | Take a PR off Arita's list by itself when its migration clashes with the newest main | none, team tooling | S | nothing |  |
+| 7 | [#206](https://github.com/aritaberisha-maxasp/argus/issues/206) | Case trail test can fail on a reused test database | none, test reliability | S | nothing | yes |
+| 8 | [#216](https://github.com/aritaberisha-maxasp/argus/issues/216) | Add the one real Wise sandbox rate check to the go live runbook | AP-09, NF-06 | S | nothing | yes |
+| 9 | [#42](https://github.com/aritaberisha-maxasp/argus/issues/42) | Attach the invoice image and XML to every DATEV booking | BK-03, NF-01 | S | #41 | yes |
+| 10 | [#45](https://github.com/aritaberisha-maxasp/argus/issues/45) | Book supplier credit notes and offset them in the next payment run | BK-05 | S | #41 | yes |
+| 11 | [#44](https://github.com/aritaberisha-maxasp/argus/issues/44) | Convert foreign currency invoices to EUR at the Wise rate | BK-04, AR-05 | S | #41 | yes |
+
+Carry over: #192, #39 and #40 (built in PRs 209, 210 and 212, waiting for Arita's merge; 210 and 212 are rebuilt on 209 first so the merge list needs no pushes) and the DATEV spike #2, open until DATEV access is sorted. Next in line, refinement only: #48, #49, #50.
+
+Numbers for this sprint: migrations 0025 (#41), 0026 (#211), 0027 (#46, only if it needs one) and 0028 (#47) are reserved; the next free one is 0029. The next free ADR is 0011.
+
+## Sprint 5 (23 to 29 Nov 2026, done)
 
 **Sprint goal:** a checked invoice reaches its approver by email, and the approver can approve, reject or ask a question on a page, with a second approval above EUR 5,000 and reminders, all logged, while ARGUS still cannot book or pay anything.
 
