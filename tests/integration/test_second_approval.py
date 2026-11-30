@@ -21,7 +21,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import Engine, text
 
 from argus.app import create_app as create_argus
-from argus.approvals_page.decide import Choice, decide
+from argus.approvals_page.decide import Choice, NotWaiting, decide
 from argus.approvals_page.views import approval_view
 from argus.approvers.table import (
     ChangedBy,
@@ -955,5 +955,5 @@ def test_a_vendor_change_while_the_second_request_waits_starts_again_at_the_firs
     new = newest(app, case_id)
     assert (new["step"], new["recipient_id"], new["renews_id"]) == ("first", approver, second["id"])
     # Benjamin's old request can no longer be decided: only the newest one can.
-    with pytest.raises(CaseRuleBroken), unit_of_work(app, actor_of(app, benjamin)) as db:
+    with pytest.raises(NotWaiting), unit_of_work(app, actor_of(app, benjamin)) as db:
         decide(db, case_id, second["id"], Choice.APPROVE, None, None)
