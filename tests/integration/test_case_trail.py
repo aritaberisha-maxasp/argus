@@ -8,8 +8,6 @@ below is made up.
 import csv
 import io
 import logging
-import secrets
-import string
 import uuid
 from collections.abc import Iterator
 from datetime import datetime
@@ -345,10 +343,11 @@ def bank_case_from_emailed_statement(
     app: Engine, store: MemoryDocumentStore, tag: str, *, by_email: bool = True
 ) -> tuple[int, int, int, int | None]:
     """Two bank transaction cases imported from one statement that came by email. Returns
-    (case, other case on the same statement, statement, email). A currency of its own, so the
-    one statement per month rule of migration 0014 never meets another test."""
+    (case, other case on the same statement, statement, email). Migration 0014 allows one
+    imported statement per currency and month, so every test that calls this uses the
+    clean_bank fixture: it starts with no statements, also on a reused test database (#206)."""
     email_id = received_email(app, store).email_id if by_email else None
-    currency = "Q" + "".join(secrets.choice(string.ascii_uppercase) for _ in range(2))
+    currency = "QQQ"
     with unit_of_work(app, Actor.system("bank")) as db:
         sha = uuid.uuid4().hex * 2
         statement_id: int = db.execute(
@@ -392,6 +391,7 @@ def bank_case_from_emailed_statement(
     return ids[0], ids[1], statement_id, email_id
 
 
+@pytest.mark.usefixtures("clean_bank")
 def test_a_bank_transaction_trail_starts_with_the_statement_and_its_email(
     app: Engine,
     client: TestClient,
@@ -420,6 +420,7 @@ def test_a_bank_transaction_trail_starts_with_the_statement_and_its_email(
     assert times == sorted(times)
 
 
+@pytest.mark.usefixtures("clean_bank")
 def test_a_bank_transaction_from_a_statement_in_the_folder_starts_at_the_statement(
     app: Engine,
     client: TestClient,
@@ -437,6 +438,7 @@ def test_a_bank_transaction_from_a_statement_in_the_folder_starts_at_the_stateme
     assert f"bank statement: {statement_id}" in steps[0]["facts"]
 
 
+@pytest.mark.usefixtures("clean_bank")
 def test_an_invoice_trail_holds_no_bank_statement_events(
     app: Engine,
     client: TestClient,
