@@ -580,6 +580,9 @@
       const page = el("a", "Approval page", "sub");
       page.href = "/approvals/" + encodeURIComponent(c.case_id);
       status.append(page);
+    } else if (c.status === "booked" && c.payment_text) {
+      // In the payment pool, or left out because it is paid by direct debit (#46).
+      status.append(el("span", c.payment_text, "sub"));
     } else if (c.status === "closed" && c.closed_reason) {
       status.append(el("span", CLOSED_REASONS[c.closed_reason] || words(c.closed_reason), "sub"));
     }
@@ -654,8 +657,10 @@
     const parts = [];
     parts.push(el("h3", "Trail of case " + c.case_id, "resolve-title"));
     parts.push(el("p", "Every step ARGUS recorded for this case, oldest first, from the email to " +
-      "where it stands now (" + t.case.status_text.toLowerCase() + "). It comes from the audit log " +
+      "where it stands now (" + (t.status_now || t.case.status_text).toLowerCase() + "). It comes from the audit log " +
       "and cannot be changed here.", "muted"));
+    // The pool is read from the case, not logged, so the trail says it next to the steps (#46).
+    if (t.case.payment_text) parts.push(el("p", t.case.payment_text + ".", "muted"));
     if (t.truncated) parts.push(el("p", "Only the first " + t.steps.length + " steps are shown.", "problem"));
 
     const list = el("ol", null, "trail");

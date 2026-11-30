@@ -56,7 +56,7 @@ from argus.invoices_page.resolve import (
     open_case_exception,
     resolve_from_page,
 )
-from argus.invoices_page.trail import CaseTrail, berlin, case_trail, trail_file
+from argus.invoices_page.trail import CaseTrail, berlin, case_trail, status_now, trail_file
 from argus.invoices_page.views import (
     MAX_ROWS,
     MAX_SEARCH,
@@ -182,6 +182,7 @@ def choices_json(found: OpenCaseException) -> dict[str, Any]:
 def trail_json(trail: CaseTrail) -> dict[str, Any]:
     return {
         "case": row_json(trail.case),
+        "status_now": status_now(trail.case),
         "steps": [
             {
                 "chain_seq": s.chain_seq,
