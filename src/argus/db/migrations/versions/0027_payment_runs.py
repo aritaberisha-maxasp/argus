@@ -21,6 +21,7 @@ payment, and nothing calls Wise (NF-04).
   case is in at most one run at a time: a unique index over the rows not taken out. A row is
   never removed; when its case leaves the run before the hand over, or goes back to the pool
   later, the database marks it taken out with who and why.
+  A credit note taken in to be offset leaves the run with its vendor's last invoice.
 - ``payment_choice`` (PY-10): a person holds an invoice back, releases the hold, or adds it to
   the next run by hand, always with a reason of at least three characters. Only a person makes
   a choice (a ``user:`` actor with a name); a job never does. The database records who, the
@@ -227,7 +228,12 @@ begin
   end if;
   -- A job builds the run. A person only adds a case by hand, through their choice and its
   -- reason (payment_choice_apply), never straight into a run (compliance review of PR 222).
-  if a[1] <> 'system' and (new.reason <> 'added_by_hand' or new.choice_id is null) then
+  -- The choice must be made in this same transaction, so an old add from before a hold and a
+  -- release cannot be used again (code review of PR 222).
+  if a[1] <> 'system' and (new.reason <> 'added_by_hand' or new.choice_id is null
+                           or not exists (select 1 from payment_choice
+                                          where id = new.choice_id
+                                            and txid = txid_current())) then
     raise exception 'a person adds case % to a payment run only with a choice and a reason',
       new.case_id;
   end if;
@@ -306,7 +312,7 @@ end $$;
 create or replace function payment_run_take_out(cid bigint, why text) returns void
 language plpgsql security definer
 set search_path = pg_catalog, public, pg_temp as $$
-declare c invoice_case; it payment_run_item; r payment_run; eid bigint;
+declare c invoice_case; it payment_run_item; r payment_run; eid bigint; cn bigint;
 begin
   select * into c from invoice_case where id = cid for update;
   if c.status is distinct from 'in_payment_run' then
@@ -320,6 +326,22 @@ begin
   if r.handed_over_at is null then
     perform payment_run_mark_out(cid, why);
     update invoice_case set status = 'booked' where id = cid;
+    -- A credit note went in only to be offset against an invoice of its vendor. When the
+    -- vendor's last invoice leaves the run, its credit notes go back to the pool too (code
+    -- review of PR 222).
+    if c.kind = 'incoming_invoice' and not exists (
+         select 1 from payment_run_item i join invoice_case o on o.id = i.case_id
+         where i.run_id = r.id and i.removed_at is null and o.kind = 'incoming_invoice'
+           and o.partner_account is not distinct from c.partner_account) then
+      for cn in select i.case_id from payment_run_item i join invoice_case o on o.id = i.case_id
+                where i.run_id = r.id and i.removed_at is null and i.reason = 'credit_note'
+                  and o.status = 'in_payment_run'
+                  and o.partner_account is not distinct from c.partner_account
+                order by i.case_id loop
+        perform payment_run_mark_out(cn, 'back_to_pool');
+        update invoice_case set status = 'booked' where id = cn;
+      end loop;
+    end if;
     return;
   end if;
   -- Its exit back to Booked, added here because a new enum value cannot be used in the
@@ -482,7 +504,12 @@ begin
   -- Added by hand: straight into a run that is built and not handed over yet, when the case is
   -- booked. Otherwise the next run takes it (argus.payments.run).
   select * into c from invoice_case where id = new.case_id;
-  select * into r from payment_run where handed_over_at is null order by handover_on desc limit 1;
+  -- Only a run whose hand over day has not passed yet (Berlin time); otherwise the next run
+  -- takes it (code review of PR 222).
+  select * into r from payment_run
+  where handed_over_at is null
+    and handover_on >= (clock_timestamp() at time zone 'Europe/Berlin')::date
+  order by handover_on limit 1;
   if c.status = 'booked' and r.id is not null then
     insert into payment_run_item (run_id, case_id, reason, choice_id)
     values (r.id, new.case_id, 'added_by_hand', new.id);

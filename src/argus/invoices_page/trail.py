@@ -194,7 +194,7 @@ def _plain(value: Any) -> str:
 
 
 def _run_text(details: dict[str, Any]) -> str | None:
-    """ "the Mid month run, November 2026 (planned 15.11.2026, handed to Wise on 13.11.2026)",
+    """ "the Mid month run, November 2026 (planned 15.11.2026, hand over to Wise on 13.11.2026)",
     from the run facts the database writes with every run event (#47)."""
     try:
         run = PaymentRunDate(
@@ -206,7 +206,7 @@ def _run_text(details: dict[str, Any]) -> str | None:
         return None
     return (
         f"the {run.label[0].lower()}{run.label[1:]} (planned {run.planned:%d.%m.%Y},"
-        f" handed to Wise on {run.handover:%d.%m.%Y})"
+        f" hand over to Wise on {run.handover:%d.%m.%Y})"
     )
 
 

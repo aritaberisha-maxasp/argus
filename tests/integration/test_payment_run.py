@@ -355,6 +355,7 @@ def test_a_held_invoice_is_left_out_and_an_added_one_taken(app: Engine, vendor: 
 
 
 def test_an_add_joins_a_run_that_is_not_handed_over_yet(app: Engine, vendor: str) -> None:
+    hand_over_all(app)  # so this run is the next one not handed over
     built = build(app, fresh_run())
     added = booked(app, vendor, due=date(2099, 1, 1))
 
@@ -561,7 +562,7 @@ def test_the_trail_shows_the_run(app: Engine, vendor: str) -> None:
     said = [s.what for s in trail.steps]
     assert any(
         f"planned {run.planned:%d.%m.%Y}" in w
-        and f"handed to Wise on {run.handover:%d.%m.%Y}" in w
+        and f"hand over to Wise on {run.handover:%d.%m.%Y}" in w
         and w.startswith("ARGUS took the invoice into the ")
         for w in said
     ), said
@@ -621,3 +622,61 @@ def test_a_person_cannot_put_a_case_straight_into_a_run(app: Engine, vendor: str
             {"r": built.run_id, "c": case_id},
         )
     assert status_of(app, case_id) is S.BOOKED
+
+
+def test_an_add_never_joins_a_run_whose_hand_over_day_has_passed(app: Engine, vendor: str) -> None:
+    """Code review of PR 222: until #50 no run is handed over, so the date decides."""
+    hand_over_all(app)
+    past = build_due_run(app, date(2026, 9, 15))
+    assert past is not None
+    added = booked(app, vendor, due=date(2099, 1, 1))
+
+    choose(app, added, PaymentChoice.ADD, "Pay with the next run")
+
+    assert status_of(app, added) is S.BOOKED
+    assert open_item(app, added) is None
+    built = build(app, fresh_run())
+    assert why_of(built, added) == "taken:added_by_hand"
+
+
+def test_a_credit_note_leaves_the_run_with_its_vendors_last_invoice(
+    app: Engine, vendor: str
+) -> None:
+    """Code review of PR 222: a credit note never stays alone in a run."""
+    invoice = booked(app, vendor, due=date(2030, 1, 1))
+    other = booked(app, vendor, due=date(2030, 1, 1))
+    note = booked(app, vendor, kind=CaseKind.INCOMING_CREDIT_NOTE, gross_cents=-10000)
+    built = build(app, fresh_run())
+    assert why_of(built, note) == "taken:credit_note"
+
+    choose(app, invoice, PaymentChoice.HOLD, "Disputed")
+    assert status_of(app, note) is S.IN_PAYMENT_RUN  # the other invoice is still in the run
+
+    choose(app, other, PaymentChoice.HOLD, "Disputed too")
+    assert status_of(app, note) is S.BOOKED
+    assert open_item(app, note) is None
+    [removed] = events(app, note, "payment_run_case_removed")
+    assert removed["details"]["why"] == "back_to_pool"
+
+
+def test_an_old_add_cannot_be_used_again_by_a_person(app: Engine, vendor: str) -> None:
+    """Code review of PR 222: the add must be made in the same transaction."""
+    hand_over_all(app)
+    case_id = booked(app, vendor, due=date(2099, 1, 1))
+    old = choose(app, case_id, PaymentChoice.ADD, "Pay early")
+    built = build(app, fresh_run())
+    assert why_of(built, case_id) == "taken:added_by_hand"
+    choose(app, case_id, PaymentChoice.HOLD, "Wait")
+    choose(app, case_id, PaymentChoice.RELEASE, "Go on")
+    later = build(app, fresh_run())
+    with (
+        pytest.raises(CaseRuleBroken, match="only with a choice and a reason"),
+        unit_of_work(app, BENJAMIN) as db,
+    ):
+        db.execute(
+            text(
+                "insert into payment_run_item (run_id, case_id, reason, choice_id)"
+                " values (:r, :c, 'added_by_hand', :x)"
+            ),
+            {"r": later.run_id, "c": case_id, "x": old},
+        )
