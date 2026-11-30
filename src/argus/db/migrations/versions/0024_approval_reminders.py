@@ -35,19 +35,24 @@ This migration adds:
   (``renew_reason``: back from the exception queue, vendor changed, person away, person
   replaced) and writes ``approval_request_renewed`` with the old request and the reason, so
   the trail shows which request was replaced (compliance review of PR 212). The clock starts
-  again from the new
-  request. The guard of 0022 gets one line, marked #40, that hands such a request to
-  ``approval_request_renewal``; everything else in it stays as it was.
+  again from the new request. The guard of 0023 (0022's with the two lines of #39) gets one
+  line, marked #40, that hands such a request to ``approval_request_renewal``; everything else
+  in it stays as it was.
+- Invoices above EUR 5,000 (#39, migration 0023). A new request is always a first one. After
+  the first approval, or while the second request waits, only a move to another vendor account
+  gives a case a new request: it goes to the new vendor's approver, who decides again, and the
+  second approval follows as usual (QA note on PR 210). A second request is never renewed for
+  any other reason: it does not go to the vendor's approver or deputy.
 - The audit events ``approval_reminder_sent``, ``approval_escalation_sent`` and
   ``approval_nudge_failed``, written by the database only. They hold the request, the address
   and the due day, nothing from the invoice (NF-03).
 
 Nothing here approves, books or pays anything (NF-04). A downgrade never loses a reminder or a
 new request: with any of them in the database it keeps the table, the column and every rule,
-as 0019 to 0022 do.
+as 0019 to 0023 do.
 
 Revision ID: 0024
-Revises: 0022
+Revises: 0023
 Create Date: 2026-11-26
 """
 
@@ -60,7 +65,7 @@ from alembic import op
 from argus.db import run_script
 
 revision = "0024"
-down_revision = "0022"
+down_revision = "0023"
 branch_labels = None
 depends_on = None
 
@@ -76,9 +81,10 @@ def _earlier(prefix: str) -> ModuleType:
     return module
 
 
-# The migration whose approval request guard this one extends. When #39's 0023 lands before this
-# one, this becomes "0023", and the renewal also sets step 'first' (see approval_request_renewal).
-GUARD_FROM = "0022"
+# The migration whose approval request guard this one extends: #39's 0023, which is 0022's guard
+# with two lines for the second approval. A renewal is always a first request (see
+# approval_request_renewal), so the line of this one goes before those two.
+GUARD_FROM = "0023"
 GUARD_START = "create or replace function approval_request_guard()"
 # The end of the UPDATE branch of the guard: the new line goes right after it.
 AFTER_UPDATE = "    new.sent_at := clock_timestamp();\n    return new;\n  end if;\n"
@@ -132,13 +138,22 @@ begin
   if c.status <> 'awaiting_approval' then
     raise exception 'case % is in % and does not wait for approval', r.case_id, c.status;
   end if;
-  select q.id, q.vendor_account, q.recipient_id, q.requested_at into o
+  select q.id, q.step, q.vendor_account, q.recipient_id, q.requested_at into o
   from approval_request q where q.case_id = r.case_id order by q.id desc limit 1;
   if not found or o.id is distinct from r.renews_id then
     raise exception 'approval request % is not the newest one of case %', r.renews_id, r.case_id;
   end if;
-  if exists (select 1 from approval_decision where request_id = o.id) then
+  -- After the first approval of an invoice above EUR 5,000, or while its second approval waits,
+  -- only a move to another vendor account sends it back to the new vendor's approver (#39).
+  if exists (select 1 from approval_decision where request_id = o.id)
+     and not (o.step = 'first' and c.partner_account is distinct from o.vendor_account
+              and exists (select 1 from approval_decision
+                          where request_id = o.id and decision = 'approved')) then
     raise exception 'approval request % has a decision already', o.id;
+  end if;
+  if o.step = 'second' and c.partner_account is not distinct from o.vendor_account then
+    raise exception 'approval request % is a second approval and case % kept its vendor',
+      o.id, r.case_id;
   end if;
   if c.partner_account is null then
     raise exception 'case % has no vendor account', r.case_id;
@@ -196,6 +211,10 @@ begin
   r.requested_at := clock_timestamp();
   r.txid := txid_current();
   r.sent_at := null;
+  -- Always a first request: the new vendor's approver decides again (#39).
+  r.step := 'first';
+  r.after_decision_id := null;
+  r.same_person := false;
   -- A new person, so a new clock (#40).
   r.query_id := null;
   r.answered_by_asker := false;
@@ -221,10 +240,12 @@ end $$;
 create or replace trigger approval_request_renewal_audit after insert on approval_request
   for each row execute function approval_request_renewal_audit();
 
--- A new request for a waiting case goes out without a move: the case already waits.
+-- A new request for a waiting case goes out without a move: the case already waits. As for a
+-- second request (0023).
 drop trigger if exists approval_request_with_move on approval_request;
 create constraint trigger approval_request_with_move after insert on approval_request
-  deferrable initially deferred for each row when (new.renews_id is null)
+  deferrable initially deferred for each row
+  when (new.step = 'first' and new.renews_id is null)
   execute function approval_request_with_move();
 
 -- ------------------------------------------------------------ reminders and escalations
@@ -405,7 +426,8 @@ do $$ begin
   drop function approval_nudge_guard();
   drop trigger approval_request_with_move on approval_request;
   create constraint trigger approval_request_with_move after insert on approval_request
-    deferrable initially deferred for each row execute function approval_request_with_move();
+    deferrable initially deferred for each row when (new.step = 'first')
+    execute function approval_request_with_move();
   drop trigger approval_request_renewal_audit on approval_request;
   drop function approval_request_renewal_audit();
   alter table approval_request drop column renews_id, drop column renew_reason;

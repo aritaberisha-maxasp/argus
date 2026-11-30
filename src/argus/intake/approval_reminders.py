@@ -14,6 +14,9 @@ address outside Max ASP, or the new vendor has no approver, the case goes to the
 queue with the same reasons as before. When an absent approver or approver address exception
 of a waiting case is resolved by ARGUS, the case gets a new request in the same step, so
 whoever is asked now gets a fresh email and a fresh clock (:func:`renew_after_exception`).
+For an invoice above EUR 5,000 (#39), once the first approval is given or while the second
+request waits, only a move to another vendor account gives it a new request: the new vendor's
+approver decides again, and the second approval follows as usual.
 
 **Reminders and escalations** (:func:`send_nudges`). The clock starts at
 ``coalesce(clock_from, sent_at)`` of the newest request (migration 0022 keeps the old clock
@@ -94,11 +97,24 @@ _STALE = """
     left join approver dp on dp.object_id = va.deputy_id
     where c.status = 'awaiting_approval'
       and c.kind in ('incoming_invoice', 'incoming_credit_note')
-      and not exists (select 1 from approval_decision d where d.request_id = q.id)
-      and not (
-        c.partner_account is not distinct from q.vendor_account
-        and (coalesce(lower(q.recipient_id) = lower(ap.object_id) and not ap.absent, false)
-             or coalesce(lower(q.recipient_id) = lower(dp.object_id) and not dp.absent, false)))
+      and (
+        -- A first request nobody decided on yet, whose person can no longer decide.
+        (q.step = 'first'
+         and not exists (select 1 from approval_decision d where d.request_id = q.id)
+         and not (
+           c.partner_account is not distinct from q.vendor_account
+           and (coalesce(lower(q.recipient_id) = lower(ap.object_id) and not ap.absent, false)
+                or coalesce(lower(q.recipient_id) = lower(dp.object_id) and not dp.absent,
+                            false))))
+        -- After the first approval above EUR 5,000, or while the second request waits: only
+        -- a move to another vendor account (#39).
+        or (c.partner_account is distinct from q.vendor_account
+            and ((q.step = 'first'
+                  and exists (select 1 from approval_decision d
+                              where d.request_id = q.id and d.decision = 'approved'))
+                 or (q.step = 'second'
+                     and not exists (select 1 from approval_decision d
+                                     where d.request_id = q.id)))))
       and (cast(:only as bigint[]) is null or c.id = any(cast(:only as bigint[])))
     order by c.id
 """
