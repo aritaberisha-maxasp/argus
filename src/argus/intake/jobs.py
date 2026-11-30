@@ -78,6 +78,7 @@ from argus.intake.sweep import DocumentArchive, Sorting, sweep
 from argus.logsafe import FAILED_MARK as FAILED_MARK
 from argus.logsafe import OK_MARK as OK_MARK
 from argus.logsafe import log_outcome, use_safe_logging
+from argus.payments.daily import Payments
 from argus.reading.document_intelligence import AzureDocumentIntelligence
 from argus.reading.language_model import AzureOpenAIFieldModel
 from argus.secrets import EnvironmentSecretStore
@@ -258,6 +259,8 @@ class Services:
     _resources: ExitStack = field(default_factory=ExitStack)
     # Hands statement emails to the Wise statement import (#166).
     statements: Statements | None = None
+    # Builds the payment run on its hand over day and sends stop notices (#47).
+    payments: Payments | None = None
 
     def close(self) -> None:
         self._resources.close()
@@ -376,11 +379,22 @@ def services_from_env(
         # A notice about a blocked statement goes out right away when the reminder address
         # is set; otherwise the daily statement job sends it (#166).
         statements = Statements(documents, bank, graph if graph.forward_to else None)
+        # The payment run is the sweep's job only, never the removal's (#47). A stop notice goes
+        # to the reminder address with the notice call the sweep already has (#56).
+        payments = (
+            Payments(graph if graph.forward_to else None) if calls == SWEEP_JOB_CALLS else None
+        )
     except BaseException:
         resources.close()
         raise
     return Services(
-        engine, graph, DocumentArchive(documents), sorting, resources, statements=statements
+        engine,
+        graph,
+        DocumentArchive(documents),
+        sorting,
+        resources,
+        statements=statements,
+        payments=payments,
     )
 
 
@@ -473,7 +487,12 @@ def digest_services_from_env(environ: Mapping[str, str]) -> DigestServices:
 def run_sweep(services: Services) -> bool:
     """One sweep. True when nothing failed, including when another sweep was running."""
     result = sweep(
-        services.engine, services.graph, services.archive, services.sorting, services.statements
+        services.engine,
+        services.graph,
+        services.archive,
+        services.sorting,
+        services.statements,
+        services.payments,
     )
     return result.failed == 0
 

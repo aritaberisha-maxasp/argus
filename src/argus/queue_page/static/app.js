@@ -47,6 +47,7 @@
     approver_absent: { label: "Approver away", one: "Approver away", many: "Approvers away" },
     approver_address_outside: { label: "Approver address", one: "Outside approver address", many: "Outside approver addresses" },
     approver_query: { label: "Approver question", one: "Approver question", many: "Approver questions", flag: true },
+    transfer_to_remove: { label: "Remove in Wise", one: "Transfer to remove in Wise", many: "Transfers to remove in Wise", flag: true },
   };
 
   function reasonInfo(reason, text) {

@@ -206,7 +206,7 @@
 
   // Asks ARGUS for JSON with the person's token. A refusal with a sentence for the person
   // (422, 409) shows that sentence.
-  async function call(token, path, body) {
+  async function call(token, path, body, forbidden) {
     const response = await fetch(path, {
       method: body === undefined ? "GET" : "POST",
       headers: Object.assign({ Authorization: "Bearer " + (await token()) },
@@ -219,7 +219,7 @@
       sessionStorage.removeItem(DEV_TOKEN_KEY);
       throw new Error("Your sign in has run out. Reload the page to sign in again.");
     }
-    if (response.status === 403) throw new Error("Your account may not resolve exceptions. Ask Arita if you need it.");
+    if (response.status === 403) throw new Error(forbidden || "Your account may not resolve exceptions. Ask Arita if you need it.");
     if (response.status === 404) throw new Error("This exception is no longer open. Reload the list.");
     if (response.status === 422 || response.status === 409) {
       let problem = "";
@@ -581,10 +581,20 @@
       page.href = "/approvals/" + encodeURIComponent(c.case_id);
       status.append(page);
     } else if (c.status === "booked" && c.payment_text) {
-      // In the payment pool, or left out because it is paid by direct debit (#46).
+      // In the payment pool, held back, or left out because it is paid by direct debit (#46, #47).
       status.append(el("span", c.payment_text, "sub"));
     } else if (c.status === "closed" && c.closed_reason) {
       status.append(el("span", CLOSED_REASONS[c.closed_reason] || words(c.closed_reason), "sub"));
+    }
+    if (c.payment_hold && c.status !== "booked") status.append(el("span", "Held back from payment runs", "sub"));
+    // Hold back, release or add to the next run (PY-10, #47). Finance only; the server checks.
+    if (PAYABLE.has(c.kind) && !["paid", "closed", "received"].includes(c.status)) {
+      const pay = el("button", "Payment", "button small");
+      pay.type = "button";
+      pay.setAttribute("aria-expanded", "false");
+      pay.addEventListener("click", () => togglePanel(tr, pay, "payment-" + c.case_id,
+        "Payment of case " + c.case_id, (panel, close) => panel.replaceChildren(...paymentForm(c, close))));
+      status.append(pay);
     }
     // The approver's decision (#38): approved or rejected, by whom and when.
     if (c.decision && c.decided_by_name) {
@@ -716,6 +726,90 @@
     const buttons = el("div", null, "resolve-buttons");
     buttons.append(download, closeButton);
     parts.push(buttons, done);
+    return parts;
+  }
+
+  // --- holding back or adding an invoice (PY-10, #47) --------------------------------------
+
+  const PAYABLE = new Set(["incoming_invoice", "incoming_credit_note"]);
+
+  function paymentChoices(c) {
+    if (c.payment_hold) {
+      return [{ value: "release", label: "Release the hold", explain: "Payment runs may take the invoice again, by its due date." }];
+    }
+    const out = [{ value: "hold", label: "Hold back", explain: c.status === "in_payment_run"
+      ? "Takes it out of its run, back to the pool. If the run is already with Wise, ARGUS emails you to remove the transfer there."
+      : "No payment run takes it until the hold is released." }];
+    if (c.status !== "in_payment_run" && c.payment_state !== "direct_debit") {
+      out.push({ value: "add", label: "Add to the next run", explain: "The next payment run takes it, whatever its due date." });
+    }
+    return out;
+  }
+
+  function paymentForm(c, close) {
+    const parts = [el("h3", "Payment of case " + c.case_id, "resolve-title")];
+    const form = el("form", null, "resolve-form");
+    const set = el("fieldset", null, "choices");
+    set.append(el("legend", "What should happen?"));
+    const name = "payment-" + c.case_id;
+    paymentChoices(c).forEach((choice, i) => {
+      const input = el("input");
+      input.type = "radio";
+      input.name = name;
+      input.id = name + "-" + i;
+      input.value = choice.value;
+      input.required = true;
+      const label = el("label", null, "choice");
+      label.htmlFor = input.id;
+      label.append(el("span", choice.label, "choice-label"), el("span", choice.explain, "sub"));
+      const line = el("div", null, "choice-line");
+      line.append(input, label);
+      set.append(line);
+    });
+    const reason = el("textarea", null, "comment");
+    reason.id = "reason-" + c.case_id;
+    reason.required = true;
+    reason.minLength = 3;
+    reason.maxLength = 500;
+    const reasonLabel = el("label", "Why (3 to 500 characters, no personal details)");
+    reasonLabel.htmlFor = reason.id;
+    const reasonRow = el("p", null, "field");
+    reasonRow.append(reasonLabel, reason);
+    const save = el("button", "Save", "button primary");
+    save.type = "submit";
+    const cancel = el("button", "Cancel", "button");
+    cancel.type = "button";
+    cancel.addEventListener("click", close);
+    const buttons = el("div", null, "resolve-buttons");
+    buttons.append(save, cancel);
+    const result = el("p");
+    result.setAttribute("role", "status");
+    form.append(set, reasonRow, buttons, result);
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const picked = form.querySelector('input[name="' + name + '"]:checked');
+      if (!picked) {
+        result.className = "problem";
+        result.textContent = "Pick what should happen.";
+        return;
+      }
+      save.disabled = true;
+      result.className = "muted";
+      result.textContent = "Saving…";
+      try {
+        const answer = await call(state.token, "/cases/" + encodeURIComponent(c.case_id) + "/payment-choice",
+          { choice: picked.value, reason: reason.value },
+          "Only finance can hold back an invoice or add it to a run. Ask Arita if you need it.");
+        state.done = "Case " + answer.case.case_id + " is saved and now " + answer.case.status_text.toLowerCase() +
+          (answer.case.payment_hold ? ", held back from payment runs." : ".");
+        await refresh();
+      } catch (e) {
+        result.className = "problem";
+        result.textContent = e.message;
+        save.disabled = false;
+      }
+    });
+    parts.push(form);
     return parts;
   }
 

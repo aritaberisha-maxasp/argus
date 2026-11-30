@@ -105,6 +105,8 @@ class CaseRow:
     # is paid by direct debit (#46). None for every other case.
     payment_state: PaymentState | None = None
     payment_text: str | None = None
+    # Held back from payment runs by a person (PY-10, #47).
+    payment_hold: bool = False
 
 
 @dataclass(frozen=True)
@@ -143,7 +145,7 @@ _LIST_HEAD = (
            q.sent_at as approval_sent_at, k.decision, k.decided_by_name, k.decided_at,
            """
     + PAYMENT_STATE_SQL
-    + """ as payment_state
+    + """ as payment_state, c.payment_hold
     """
 )
 _OPEN_EXCEPTION = """
@@ -266,6 +268,7 @@ def _row(r: Any) -> CaseRow:
         decided_by_name=r["decided_by_name"],
         decided_at=r["decided_at"],
         payment_state=payment,
+        payment_hold=bool(r["payment_hold"]),
         payment_text=PAYMENT_TEXT[payment] if payment else None,
     )
 

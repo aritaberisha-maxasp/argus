@@ -53,6 +53,7 @@ REASON_TEXT: dict[ExceptionReason, str] = {
     ExceptionReason.APPROVER_ABSENT: "The approver is away and the vendor has no deputy",
     ExceptionReason.APPROVER_ADDRESS_OUTSIDE: "The approver has an email address outside Max ASP",
     ExceptionReason.APPROVER_QUERY: "The approver sent the invoice back with a question",
+    ExceptionReason.TRANSFER_TO_REMOVE: "Remove this transfer in Wise before releasing the batch",
 }
 
 

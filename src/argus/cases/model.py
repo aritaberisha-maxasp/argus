@@ -69,6 +69,10 @@ class ExceptionReason(StrEnum):
     # The approver sent the invoice back with a question instead of deciding. Benjamin answers
     # it on the queue page, and the invoice goes back to the same approver (#192).
     APPROVER_QUERY = "approver_query"
+    # A hold or a direct debit flag reached an invoice after its payment run was handed to Wise.
+    # ARGUS cannot pull the transfer back (NF-04): Benjamin removes it in Wise, then ends this
+    # as put back in the pool (#47).
+    TRANSFER_TO_REMOVE = "transfer_to_remove"
 
 
 class Outcome(StrEnum):

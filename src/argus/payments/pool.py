@@ -48,18 +48,22 @@ IN_POOL_SQL = f"({BOOKED_PAYABLE_SQL} and not {DIRECT_DEBIT_SQL})"
 # page and the case trail show it as PAYMENT_TEXT.
 PAYMENT_STATE_SQL = (
     f"case when {BOOKED_PAYABLE_SQL} then"
-    f" case when {DIRECT_DEBIT_SQL} then 'direct_debit' else 'in_pool' end end"
+    f" case when {DIRECT_DEBIT_SQL} then 'direct_debit'"
+    " when c.payment_hold then 'held' else 'in_pool' end end"
 )
 
 
 class PaymentState(StrEnum):
     IN_POOL = "in_pool"
     DIRECT_DEBIT = "direct_debit"
+    # In the pool, but held back by a person, so no run takes it (PY-10, #47).
+    HELD = "held"
 
 
 PAYMENT_TEXT: dict[PaymentState, str] = {
     PaymentState.IN_POOL: "In the payment pool",
     PaymentState.DIRECT_DEBIT: "Paid by direct debit, not in a payment run",
+    PaymentState.HELD: "In the payment pool, held back from payment runs",
 }
 
 
@@ -104,7 +108,8 @@ def payment_pool(connection: Connection) -> list[PoolEntry]:
 
 
 def payment_state(connection: Connection, case_id: int) -> PaymentState | None:
-    """Where one case stands for payment: in the pool, left out because of direct debit, or
+    """Where one case stands for payment: in the pool, in it but held back (#47), left out
+    because of direct debit, or
     None when it is not a booked incoming invoice or credit note (or there is no such case)."""
     found = connection.execute(text(_STATE), {"id": case_id}).scalar_one_or_none()
     return PaymentState(found) if found else None

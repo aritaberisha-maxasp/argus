@@ -64,8 +64,10 @@ from argus.invoices_page.views import (
     CaseFilter,
     CaseList,
     CaseRow,
+    case_row,
     case_rows,
 )
+from argus.payments.choices import MAX_REASON, BadChoice, PaymentChoice, make_choice
 from argus.queue_page.web import _page_headers, _sign_in_mode
 
 log = logging.getLogger(__name__)
@@ -85,6 +87,8 @@ PAGE_PATHS = frozenset({PAGE_PATH} | set(_ASSETS))
 
 # Finance and admin see every case (NF-03). Approvers do not, see above.
 CaseReader = Annotated[SignedInUser, Depends(require_role(Role.FINANCE, Role.ADMIN))]
+# Only finance holds an invoice back or adds it to a run (PY-10, #47). Not admin, not an approver.
+PaymentChooser = Annotated[SignedInUser, Depends(require_role(Role.FINANCE))]
 # A case ID as the database stores it (bigint). Anything else is a 422, never a database error.
 CaseId = Annotated[int, Path(ge=1, le=2**63 - 1)]
 
@@ -99,6 +103,16 @@ class CaseQuery(BaseModel):
     q: Annotated[str | None, Field(max_length=MAX_SEARCH)] = None
     received_from: date | None = None
     received_to: date | None = None
+
+
+class PaymentChoiceForm(BaseModel):
+    """Hold an invoice back, release the hold, or add it to the next run, and why (PY-10)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    choice: PaymentChoice
+    # Longer than the stored limit, so a long reason gets the plain sentence, not a 422 list.
+    reason: Annotated[str, Field(max_length=MAX_REASON * 4)]
 
 
 class ResolutionForm(BaseModel):
@@ -329,6 +343,40 @@ def install_invoices_page(app: FastAPI, engine: Callable[[], Engine]) -> None:
                 "others_open": done.others_open,
             }
         )
+
+    @app.post("/cases/{case_id}/payment-choice")
+    def payment_choice(case_id: CaseId, form: PaymentChoiceForm, user: PaymentChooser) -> Response:
+        """Hold the invoice back from payment runs, release the hold, or add it to the next
+        run, with a reason (PY-10). The database records who and takes the invoice out of a
+        run that is not handed over yet, or stops it for Benjamin when it was (#47)."""
+        try:
+            with unit_of_work(engine(), user.actor) as db:
+                choice_id = make_choice(db, case_id, form.choice, form.reason)
+            with unit_of_work(engine(), user.actor) as db:
+                _read_only(db)
+                row = case_row(db, case_id)
+        except BadChoice as problem:
+            return _json({"problem": str(problem)}, status.HTTP_422_UNPROCESSABLE_ENTITY)
+        except CaseRuleBroken as refusal:
+            # The database's sentence names IDs only, never the reason.
+            log.warning(
+                "user %s: payment choice %s on case %s refused (%s)",
+                user.object_id,
+                form.choice.value,
+                case_id,
+                type(refusal).__name__,
+            )
+            return _json({"problem": f"ARGUS refused this: {refusal}."}, status.HTTP_409_CONFLICT)
+        log.info(
+            "user %s made payment choice %s (%s) on case %s",
+            user.object_id,
+            choice_id,
+            form.choice.value,
+            case_id,
+        )
+        if row is None:  # pragma: no cover - the database refused an unknown case above
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "no such case")
+        return _json({"choice_id": choice_id, "case": row_json(row)})
 
     @app.get("/cases/{case_id}/trail")
     def trail(case_id: CaseId, user: CaseReader) -> Response:

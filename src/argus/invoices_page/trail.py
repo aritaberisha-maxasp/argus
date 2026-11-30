@@ -36,7 +36,7 @@ import csv
 import io
 import json
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -44,6 +44,8 @@ from sqlalchemy import Connection, text
 
 from argus.cases.model import CaseStatus, ExceptionReason, Outcome
 from argus.invoices_page.views import STATUS_TEXT, CaseRow, case_row
+from argus.payments.run import LEFT_OUT_TEXT, TAKEN_TEXT
+from argus.payments.run_calendar import PaymentRunDate, RunKind
 from argus.queue_page.views import REASON_TEXT
 
 BERLIN = ZoneInfo("Europe/Berlin")
@@ -82,6 +84,14 @@ EVENT_TEXT: dict[str, str] = {
     "approval_requested": "ARGUS sent the case for approval",
     "approval_request_sent": "ARGUS emailed the approval request",
     "approval_decided": "A person decided on the invoice",
+    "payment_run_case_added": "ARGUS took the invoice into a payment run",
+    "payment_run_case_left_out": "A payment run left the invoice in the pool",
+    "payment_run_case_removed": "The invoice was taken out of its payment run",
+    "payment_choice_made": "A person changed whether the invoice is paid in a run",
+    "payment_stop_notice_sent": "ARGUS emailed Benjamin to remove the transfer in Wise",
+    "payment_stop_notice_not_sent": (
+        "ARGUS did not email Benjamin to remove the transfer in Wise (shadow mode)"
+    ),
 }
 
 OUTCOME_TEXT: dict[Outcome, str] = {
@@ -183,8 +193,60 @@ def _plain(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(", ", ": "))
 
 
+def _run_text(details: dict[str, Any]) -> str | None:
+    """ "the Mid month run, November 2026 (planned 15.11.2026, handed to Wise on 13.11.2026)",
+    from the run facts the database writes with every run event (#47)."""
+    try:
+        run = PaymentRunDate(
+            RunKind(details["run_kind"]),
+            date.fromisoformat(details["planned_on"]),
+            date.fromisoformat(details["handover_on"]),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+    return (
+        f"the {run.label[0].lower()}{run.label[1:]} (planned {run.planned:%d.%m.%Y},"
+        f" handed to Wise on {run.handover:%d.%m.%Y})"
+    )
+
+
+CHOICE_TEXT = {
+    "hold": "held the invoice back from payment runs",
+    "release": "released the hold, so payment runs may take the invoice again",
+    "add": "added the invoice to the next payment run by hand",
+}
+
+
+def _payment_text(event_type: str, details: dict[str, Any]) -> str | None:
+    """A sentence for the payment run events (#47), or None to fall back to EVENT_TEXT."""
+    if event_type == "payment_choice_made" and details.get("choice") in CHOICE_TEXT:
+        return f"{details.get('name') or 'A person'} {CHOICE_TEXT[details['choice']]}"
+    run = _run_text(details)
+    if run is None:
+        return None
+    if event_type == "payment_run_case_added":
+        why = TAKEN_TEXT.get(str(details.get("reason")))
+        return f"ARGUS took the invoice into {run}" + (f": {why}" if why else "")
+    if event_type == "payment_run_case_left_out":
+        why = LEFT_OUT_TEXT.get(str(details.get("why")))
+        return f"ARGUS left the invoice out of {run}" + (f": {why}" if why else "")
+    if event_type == "payment_run_case_removed":
+        why = REMOVED_TEXT.get(str(details.get("why")))
+        return f"The invoice was taken out of {run}" + (f": {why}" if why else "")
+    return None
+
+
+REMOVED_TEXT = {
+    "payment_hold": "held back, back in the pool",
+    "direct_debit": "paid by direct debit, back in the pool",
+    "back_to_pool": "back in the pool",
+}
+
+
 def describe(event_type: str, from_status: Any, to_status: Any, details: dict[str, Any]) -> str:
     """One plain sentence for an event of the trail."""
+    if event_type.startswith("payment_") and (said := _payment_text(event_type, details)):
+        return said
     if event_type == "account_proposed" and details.get("gl_account"):
         key = f"tax key {details['tax_key']}" if details.get("tax_key") else "no tax key"
         if details.get("at_approval") and details.get("name"):
@@ -253,7 +315,8 @@ _STEPS = """
            t.from_status, t.to_status, t.details, t.statement_id,
            encode(t.hash, 'hex') as hash_hex,
            case when t.event_type = 'exception_resolved' then x.resolution
-                when t.event_type in ('case_corrected', 'account_proposed')
+                when t.event_type in ('case_corrected', 'account_proposed',
+                                      'payment_choice_made')
                   then t.details ->> 'reason'
                 when t.event_type = 'approval_decided'
                   then (select d.comment from approval_decision d
@@ -299,9 +362,12 @@ def _name_of(
     a step without one falls back to the name ARGUS knows today (code review of PR 181)."""
     if actor_type != "user":
         return None
-    if event_type in ("case_corrected", "account_proposed", "approval_decided") and isinstance(
-        details.get("name"), str
-    ):
+    if event_type in (
+        "case_corrected",
+        "account_proposed",
+        "approval_decided",
+        "payment_choice_made",
+    ) and isinstance(details.get("name"), str):
         return str(details["name"])
     return names.get(actor)
 
