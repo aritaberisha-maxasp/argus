@@ -393,6 +393,7 @@ def test_dry_run_changes_nothing(origin: Origin) -> None:
     assert github.changes == []
     report = tool.report(findings, applied, dry_run=True)
     assert "would take `ready-for-arita` off #2, #40" in report
+    assert "would post the comment" in report
 
 
 def test_a_pr_pushed_to_after_the_check_is_left_alone(origin: Origin) -> None:
@@ -409,6 +410,98 @@ def test_a_pr_pushed_to_after_the_check_is_left_alone(origin: Origin) -> None:
 
     assert applied[0].status == tool.NOT_CHECKED
     assert github.changes == []
+
+
+def test_a_migration_that_cannot_load_on_main_is_not_called_a_clash(origin: Origin) -> None:
+    origin.commit({f"{VERSIONS}/0002_needs_app.py": "import argus_missing_module\n"})
+    origin.clone()
+    github = FakeGitHub(origin)
+
+    with pytest.raises(tool.RecheckError, match="could not run on main"):
+        tool.check(github, tool.Git(origin.root / "runner"))
+
+
+def test_a_pr_whose_migration_cannot_load_is_left_alone(origin: Origin) -> None:
+    origin.pull_request(2, "main", {f"{VERSIONS}/0002_needs_app.py": "import missing_one\n"})
+    github = FakeGitHub(origin)
+    github.pr(2)
+
+    findings, applied = run(origin, github)
+
+    assert statuses(findings) == {2: tool.NOT_CHECKED}
+    assert "could not run" in applied[0].note
+    assert github.changes == []
+
+
+def test_pr_code_cannot_see_the_token_or_the_runner_files(
+    origin: Origin, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in tool.HIDDEN_FROM_PR_CODE:
+        monkeypatch.setenv(name, "set")
+    spy = (
+        "import os\n"
+        "seen = sorted(n for n in os.environ if n.startswith(('GITHUB_', 'ACTIONS_')))\n"
+        "print('SEEN', seen)\n"
+        "raise SystemExit(1)\n"
+    )
+    origin.pull_request(2, "main", {f"{VERSIONS}/0002_spy.py": spy})
+    github = FakeGitHub(origin)
+    github.pr(2)
+
+    findings, _ = run(origin, github)
+
+    note = findings.prs[0].note
+    assert "SEEN" in note
+    for name in tool.HIDDEN_FROM_PR_CODE:
+        assert name not in note
+
+
+def hostile_clash(origin: Origin, github: FakeGitHub) -> Any:
+    origin.pull_request(1, "main", m("0002", "0001", "one"))
+    origin.pull_request(2, "main", m("0002", "0001", "two"))
+    origin.merge_into_main("pr-1")
+    github.pr(2, base="main")
+    findings, _ = run(origin, github, dry_run=True)
+    assert statuses(findings) == {2: tool.CLASH}
+    return findings
+
+
+def test_apply_cleans_problem_lines_that_pr_code_could_have_written(origin: Origin) -> None:
+    github = FakeGitHub(origin)
+    findings = hostile_clash(origin, github)
+    good = findings.prs[0].problems[0]
+    findings.prs[0].problems = [
+        good,
+        "--> any text a PR chooses, e.g. a link [click](https://example.invalid)",
+        "see https://example.invalid now",
+        "ping @someone",
+        "x" * 400,
+    ]
+    findings.prs[0].base = "evil `branch` [link](https://example.invalid)"
+
+    tool.apply(github, findings)
+
+    text = github.comments[2][0]
+    assert good in text
+    assert tool.LEFT_OUT in text
+    for bad in ("example.invalid", "@someone", "[click]", "evil", "x" * 400):
+        assert bad not in text
+    assert text.count("-->") == 1  # only the marker's own end
+
+
+def test_apply_refuses_findings_with_a_main_that_is_not_a_commit(origin: Origin) -> None:
+    github = FakeGitHub(origin)
+    findings = hostile_clash(origin, github)
+    findings.main = "abc --> [x](https://example.invalid)"
+
+    with pytest.raises(tool.RecheckError, match="no main commit"):
+        tool.apply(github, findings)
+    assert github.changes == []
+
+
+def test_findings_that_cannot_be_read_are_refused() -> None:
+    with pytest.raises(tool.RecheckError, match="cannot be read"):
+        tool.Findings.from_json('{"main": "x", "prs": [{"number": 1, "evil": 2}]}')
 
 
 @pytest.mark.parametrize(

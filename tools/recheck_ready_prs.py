@@ -24,7 +24,10 @@ run for the same main does not post it again. A PR that does not clash, or that 
 the check, is left alone.
 
 The two modes run in two jobs, so the job that reads PR migration files (Alembic imports them)
-has no token that can write, and the job that can write never runs PR code.
+has no token that can write, and the job that can write never runs PR code. PR code can still
+shape what the check job hands over, so ``apply`` trusts none of it: ``main`` must be a commit
+id, the base branch and head come from the GitHub API, and a problem line is only posted when it
+looks like what ``tools/check_migrations.py`` prints (review of PR 221).
 
 The script reads ``GITHUB_TOKEN`` and ``GITHUB_REPOSITORY`` from the environment, uses the
 GitHub REST API only and needs nothing but the standard library and git. The check itself needs
@@ -34,6 +37,7 @@ Alembic, like ``tools/check_migrations.py``.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -72,6 +76,28 @@ IDENTITY = {
     "GIT_COMMITTER_NAME": "ready PR recheck",
     "GIT_COMMITTER_EMAIL": "recheck@localhost",
 }
+
+# What the check hands to Alembic may not reach: the token, and the runner's files that set the
+# step's outputs, environment, PATH and summary (review of PR 221).
+HIDDEN_FROM_PR_CODE = frozenset(
+    {
+        "GITHUB_TOKEN",
+        "GITHUB_OUTPUT",
+        "GITHUB_ENV",
+        "GITHUB_PATH",
+        "GITHUB_STATE",
+        "GITHUB_STEP_SUMMARY",
+        "ACTIONS_RUNTIME_TOKEN",
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+        "ACTIONS_ID_TOKEN_REQUEST_URL",
+    }
+)
+COULD_NOT_RUN = "The migration check could not run: "
+COMMIT_ID = re.compile(r"^[0-9a-f]{40}$")
+# The characters check_migrations.py uses in its lines. No markup, no mention, no link.
+PLAIN_LINE = re.compile(r"^[A-Za-z0-9 _.,:;/()'\"=+-]{1,300}$")
+LEFT_OUT = "A line from the migration check was left out because it did not look like one."
+MOST_LINES = 10
 
 CLASH = "clash"
 CLEAN = "clean"
@@ -176,13 +202,26 @@ class Git:
         self.repo = repo
         self.remote = remote
 
+    @staticmethod
+    def auth() -> dict[str, str]:
+        """The read only token for git's fetch, for this git call only, never in .git/config."""
+        token = os.environ.get("GITHUB_TOKEN", "")
+        if not token:
+            return {}
+        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        return {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+            "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}",
+        }
+
     def run(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
         result = subprocess.run(  # noqa: S603 (fixed git commands, no shell)
             ["git", *args],  # noqa: S607 (git from the runner's PATH)
             cwd=self.repo,
             capture_output=True,
             text=True,
-            env={**os.environ, **IDENTITY},
+            env={**os.environ, **IDENTITY, **self.auth()},
             check=False,
         )
         if check and result.returncode != 0:
@@ -228,8 +267,9 @@ def migration_problems(git: Git, commit: str) -> list[str]:
     """What ``tools/check_migrations.py`` says about the migrations of a commit."""
     with tempfile.TemporaryDirectory(prefix="recheck-") as temp:
         folder = git.write_migrations(commit, Path(temp))
-        # Alembic imports the migration files, so the check runs without the token.
-        env = {key: value for key, value in os.environ.items() if key != "GITHUB_TOKEN"}
+        # Alembic imports the migration files, which is PR code: it runs without the token and
+        # without the runner's files for outputs and environment.
+        env = {k: v for k, v in os.environ.items() if k not in HIDDEN_FROM_PR_CODE}
         result = subprocess.run(  # noqa: S603 (our own check, no shell)
             [sys.executable, str(TOOLS / "check_migrations.py"), str(folder)],
             capture_output=True,
@@ -246,7 +286,8 @@ def migration_problems(git: Git, commit: str) -> list[str]:
         return found
     # Not a clash the check names, for example an error. Keep its words, without the temp path.
     other = [line.replace(temp, "") for line in (result.stdout + result.stderr).splitlines()]
-    return [line for line in other if line.strip()][-3:] or ["The migration check failed."]
+    kept = [line.strip() for line in other if line.strip()][-3:] or ["no output"]
+    return [COULD_NOT_RUN + "; ".join(kept)]
 
 
 @dataclass
@@ -269,8 +310,11 @@ class Findings:
 
     @classmethod
     def from_json(cls, text: str) -> Findings:
-        data = json.loads(text)
-        return cls(data["main"], [Finding(**item) for item in data["prs"]])
+        try:
+            data = json.loads(text)
+            return cls(data["main"], [Finding(**item) for item in data["prs"]])
+        except (ValueError, KeyError, TypeError) as error:
+            raise RecheckError("The findings from the check job cannot be read.") from error
 
 
 def check_pr(github: GitHub, git: Git, main: str, number: int) -> Finding:
@@ -296,8 +340,12 @@ def check_pr(github: GitHub, git: Git, main: str, number: int) -> Finding:
     if merged is None:
         finding.note = "it has a merge conflict, GitHub shows that on the PR"
         return finding
-    finding.problems = migration_problems(git, merged)
-    finding.status = CLASH if finding.problems else CLEAN
+    problems = migration_problems(git, merged)
+    if problems and problems[0].startswith(COULD_NOT_RUN):
+        finding.note = problems[0]
+        return finding
+    finding.problems = problems
+    finding.status = CLASH if problems else CLEAN
     return finding
 
 
@@ -306,6 +354,10 @@ def check(github: GitHub, git: Git) -> Findings:
     if main is None:
         raise RecheckError("Could not fetch main.")
     broken = migration_problems(git, main)
+    if broken and broken[0].startswith(COULD_NOT_RUN):
+        raise RecheckError(
+            "The migration check could not run on main, so no PR was checked: " + broken[0]
+        )
     if broken:
         raise RecheckError(
             "The migrations on main itself clash, so no PR was checked: " + "; ".join(broken)
@@ -323,11 +375,27 @@ def marker(main: str) -> str:
     return f"{MARKER_PREFIX}{main} -->"
 
 
-def comment(finding: Finding, main: str) -> str:
+def safe_problems(problems: object) -> list[str]:
+    """The problem lines that look like the migration check's own, the rest as one sentence."""
+    if not isinstance(problems, list):
+        return [LEFT_OUT]
+    kept: list[str] = []
+    for line in problems[:MOST_LINES]:
+        plain = isinstance(line, str) and PLAIN_LINE.match(line)
+        looks_like_link = isinstance(line, str) and ("://" in line or "www." in line)
+        text = line if plain and not looks_like_link else LEFT_OUT
+        if text not in kept:
+            kept.append(str(text))
+    if len(problems) > MOST_LINES and LEFT_OUT not in kept:
+        kept.append(LEFT_OUT)
+    return kept or [LEFT_OUT]
+
+
+def comment(problems: list[str], main: str, base: str) -> str:
     where = f"main at `{main[:7]}`"
-    if finding.base != MAIN:
-        where += f" merged with its base branch `{finding.base}`"
-    clashes = "\n".join(f"- {problem}" for problem in finding.problems)
+    if base != MAIN:
+        where += f" merged with its base branch `{base}`"
+    clashes = "\n".join(f"- {problem}" for problem in problems)
     return (
         f"{marker(main)}\n"
         f"Main moved, and this PR's migrations now clash with it. I merged this PR on top of "
@@ -365,6 +433,10 @@ def apply_one(github: GitHub, finding: Finding, main: str, *, dry_run: bool) -> 
     applied = Applied(finding.number, finding.status, note=finding.note)
     if finding.status != CLASH:
         return applied
+    if not isinstance(finding.number, int) or not isinstance(finding.head, str):
+        applied.status = NOT_CHECKED
+        applied.note = "the finding is not well formed, left alone"
+        return applied
     pr = github.get(f"/pulls/{finding.number}")
     if pr.get("state") != "open" or pr["head"]["sha"] != finding.head:
         applied.status = NOT_CHECKED
@@ -388,11 +460,14 @@ def apply_one(github: GitHub, finding: Finding, main: str, *, dry_run: bool) -> 
     for number in applied.moved_to_in_progress:
         github.post(f"/issues/{number}/labels", {"labels": [IN_PROGRESS]})
     if applied.commented:
-        github.post(f"/issues/{finding.number}/comments", {"body": comment(finding, main)})
+        text = comment(safe_problems(finding.problems), main, str(pr["base"]["ref"]))
+        github.post(f"/issues/{finding.number}/comments", {"body": text})
     return applied
 
 
 def apply(github: GitHub, findings: Findings, *, dry_run: bool = False) -> list[Applied]:
+    if not isinstance(findings.main, str) or not COMMIT_ID.match(findings.main):
+        raise RecheckError("The findings name no main commit, so nothing was changed.")
     return [apply_one(github, finding, findings.main, dry_run=dry_run) for finding in findings.prs]
 
 
@@ -410,7 +485,8 @@ def report(findings: Findings, applied: list[Applied], *, dry_run: bool) -> str:
             if item.moved_to_in_progress:
                 moved = ", ".join(f"#{n}" for n in item.moved_to_in_progress)
                 text += f", `{IN_PROGRESS}` on {moved}"
-            text += ", posted the comment." if item.commented else ", comment was already there."
+            posted = "would post" if dry_run else "posted"
+            text += f", {posted} the comment." if item.commented else ", comment was already there."
             lines.append(text)
         else:
             lines.append(f"- #{item.number}: not checked ({item.note}), left alone.")

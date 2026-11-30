@@ -37,11 +37,13 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install Alembic
-        run: pip install "alembic>=1.14,<2"
+      # The migrations import argus.db, so the app from main is installed, not only Alembic.
+      - name: Install the app
+        run: pip install -e .
       - name: Merge each ready PR onto main and check its migrations
         id: check
         env:
