@@ -1,0 +1,79 @@
+name: Recheck ready PRs
+
+# Every time main moves, tries each open PR with ready-for-arita on top of the new main and
+# takes the label off a PR whose migrations now clash (#215, docs/process/workflow.md "One line
+# of migrations"). The logic and its rules live in tools/recheck_ready_prs.py.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only list what would change, change nothing
+        type: boolean
+        default: false
+
+# Nothing by default. Each job asks for what it needs below.
+permissions: {}
+
+concurrency:
+  group: recheck-ready-prs
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check ready PRs on top of main
+    # Alembic imports the PRs' migration files here, so this job can only read.
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      findings: ${{ steps.check.outputs.findings }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Alembic
+        run: pip install "alembic>=1.14,<2"
+      - name: Merge each ready PR onto main and check its migrations
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python tools/recheck_ready_prs.py check --findings "$RUNNER_TEMP/findings.json"
+          echo "findings=$(cat "$RUNNER_TEMP/findings.json")" >> "$GITHUB_OUTPUT"
+
+  apply:
+    name: Take the label off PRs that clash
+    needs: check
+    # Changes labels and comments only. It never runs code from a PR.
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Take the label off and comment
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          FINDINGS: ${{ needs.check.outputs.findings }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          printf '%s' "$FINDINGS" > "$RUNNER_TEMP/findings.json"
+          if [ "$DRY_RUN" = "true" ]; then
+            python3 tools/recheck_ready_prs.py apply "$RUNNER_TEMP/findings.json" --dry-run
+          else
+            python3 tools/recheck_ready_prs.py apply "$RUNNER_TEMP/findings.json"
+          fi
