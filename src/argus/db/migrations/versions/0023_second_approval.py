@@ -47,7 +47,7 @@ A downgrade never loses a second request, an amount or the setting: with any of 
 database it keeps every table and rule, as 0019 to 0021 do.
 
 Revision ID: 0023
-Revises: 0021
+Revises: 0022
 Create Date: 2026-11-26
 """
 
@@ -61,7 +61,7 @@ from sqlalchemy import Connection, text
 from argus.db import run_script
 
 revision = "0023"
-down_revision = "0021"
+down_revision = "0022"
 branch_labels = None
 depends_on = None
 
@@ -392,7 +392,7 @@ begin
   return r;
 end $$;
 
--- 0020's guard, with the two lines marked #39: a second request is filled in above, and every
+-- 0022's guard, with the two lines marked #39: a second request is filled in above, and every
 -- other request is a first one, exactly as before.
 create or replace function approval_request_guard() returns trigger language plpgsql
 set search_path = pg_catalog, public, pg_temp as $$
@@ -400,6 +400,9 @@ declare
   a text[] := current_actor();
   c record;
   v record;
+  x record;
+  qq record;
+  prefer text;
 begin
   if tg_op = 'UPDATE' then
     if a[1] <> 'system' then
@@ -417,18 +420,43 @@ begin
   end if;
   if new.step = 'second' then return approval_request_second(new); end if;  -- #39
   new.step := 'first'; new.after_decision_id := null; new.same_person := false;  -- #39
-  if a[1] <> 'system' then
+  if a[1] not in ('system', 'user') then
     raise exception 'only ARGUS sends case % for approval', new.case_id;
   end if;
-  select kind, status, partner_account into c from invoice_case where id = new.case_id for update;
+  select kind, status, resume_status, exception_since, partner_account into c
+  from invoice_case where id = new.case_id for update;
   if not found then
     raise exception 'case % does not exist', new.case_id;
   end if;
   if c.kind not in ('incoming_invoice', 'incoming_credit_note') then
     raise exception 'case % is not an incoming invoice or credit note', new.case_id;
   end if;
-  if c.status <> 'received' then
-    raise exception 'case % is in % and cannot be sent for approval', new.case_id, c.status;
+  if a[1] = 'system' then
+    if c.status <> 'received' then
+      raise exception 'case % is in % and cannot be sent for approval', new.case_id, c.status;
+    end if;
+  else
+    -- A person, after answering the approver's question (#192).
+    if c.status <> 'exception' or c.resume_status is distinct from 'awaiting_approval' then
+      raise exception 'only ARGUS sends case % for approval', new.case_id;
+    end if;
+    select e.id, e.resolved_by, e.resolved_at into x
+    from exception_item e
+    where e.case_id = new.case_id and e.reason::text = 'approver_query'
+      and e.outcome = 'answered' and e.resolved_at >= c.exception_since
+    order by e.id desc limit 1;
+    if not found or x.resolved_by is distinct from a[1] || ':' || a[2] then
+      raise exception 'only ARGUS, or the person who answered the approver''s question, '
+        'sends case % for approval', new.case_id;
+    end if;
+    if exists (select 1 from approval_request
+               where case_id = new.case_id and requested_at >= x.resolved_at) then
+      raise exception 'case % went back to its approver already', new.case_id;
+    end if;
+    select q.id, q.asked_by, r.sent_at, r.requested_at, r.clock_from into qq
+    from approval_query q join approval_request r on r.id = q.request_id
+    where q.exception_id = x.id;
+    prefer := split_part(qq.asked_by, ':', 2);
   end if;
   if c.partner_account is null then
     raise exception 'case % has no vendor account yet', new.case_id;
@@ -445,6 +473,12 @@ begin
     raise exception 'vendor account % has no approver', c.partner_account;
   end if;
   new.vendor_account := c.partner_account;
+  -- The person who asked, while still the vendor's approver or deputy and not away (#192).
+  if prefer is not null and lower(prefer) = lower(v.object_id) and not v.absent then
+    v.deputy_id := null;
+  elsif prefer is not null and lower(prefer) = lower(v.deputy_id) and not v.deputy_absent then
+    v.absent := true;
+  end if;
   if not v.absent then
     new.recipient_id := v.object_id;
     new.recipient_name := v.name;
@@ -467,6 +501,16 @@ begin
   new.requested_at := clock_timestamp();
   new.txid := txid_current();
   new.sent_at := null;
+  if a[1] = 'user' then
+    new.query_id := qq.id;
+    new.answered_by_asker := lower(qq.asked_by) = lower(a[1] || ':' || a[2]);
+    new.clock_from := case when new.answered_by_asker
+                           then coalesce(qq.clock_from, qq.sent_at, qq.requested_at) end;
+  else
+    new.query_id := null;
+    new.answered_by_asker := false;
+    new.clock_from := null;
+  end if;
   return new;
 end $$;
 
@@ -811,8 +855,10 @@ def downgrade() -> None:
     run_script(bind, DOWNGRADE)
     if _kept(bind):
         return
-    # The functions as 0020, 0021 and 0002 left them. Both scripts run twice safely.
+    # The functions as 0020, 0021, 0022 and 0002 left them. These scripts run twice safely,
+    # and 0022 goes last because it replaces three of 0020's functions.
     run_script(bind, _earlier("0020").UPGRADE)
     run_script(bind, _earlier("0021").UPGRADE)
+    run_script(bind, _earlier("0022").UPGRADE)
     run_script(bind, _case_guard(widened=False))
     run_script(bind, "drop function approval_completed_after_rate(bigint);")

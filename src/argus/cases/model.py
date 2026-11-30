@@ -73,6 +73,9 @@ class ExceptionReason(StrEnum):
     # person lets the case carry on, he may give the second approval too, marked "same person"
     # (Arita on #39, 23 Nov).
     SECOND_APPROVER_SAME_PERSON = "second_approver_same_person"
+    # The approver sent the invoice back with a question instead of deciding. Benjamin answers
+    # it on the queue page, and the invoice goes back to the same approver (#192).
+    APPROVER_QUERY = "approver_query"
 
 
 class Outcome(StrEnum):
