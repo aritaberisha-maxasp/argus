@@ -171,6 +171,9 @@ create table if not exists datev_booking (
   outcome text check (outcome in ('booked', 'refused', 'not_sent', 'unclear')),
   reference text check (length(btrim(reference)) between 1 and 120),
   found_by_lookup boolean not null default false,
+  -- DATEV already held the invoice when ARGUS looked before sending, for example because a
+  -- person booked it by hand (compliance review of PR 226). Nothing was sent then.
+  found_before_sending boolean not null default false,
   refusal text check (refusal in ('period_closed', 'unknown_account',
                                   'duplicate_document_number', 'invalid', 'no_voucher_link')),
   ended_at timestamptz,                    -- set by the database
@@ -179,7 +182,8 @@ create table if not exists datev_booking (
   check ((outcome is null) = (ended_at is null)),
   check ((reference is not null) = (coalesce(outcome, '') = 'booked')),
   check ((refusal is not null) = (coalesce(outcome, '') = 'refused')),
-  check (not found_by_lookup or outcome = 'booked')
+  check (not found_by_lookup or outcome = 'booked'),
+  check (not found_before_sending or found_by_lookup)
 );
 -- One open or booked attempt per case: the same case is never sent to DATEV twice.
 create unique index if not exists datev_booking_once on datev_booking (case_id)
@@ -212,19 +216,27 @@ begin
     end if;
     if (new.case_id, new.proposal_id, new.decision_id, new.vendor_account, new.gl_account,
         new.tax_key, new.document_number, new.document_date, new.net_minor, new.vat_minor,
-        new.gross_minor, new.due_date, new.voucher_link, new.sent_by, new.sent_at, new.txid)
+        new.gross_minor, new.due_date, new.voucher_link, new.sent_by, new.sent_at, new.txid,
+        new.found_before_sending)
        is distinct from
        (old.case_id, old.proposal_id, old.decision_id, old.vendor_account, old.gl_account,
         old.tax_key, old.document_number, old.document_date, old.net_minor, old.vat_minor,
-        old.gross_minor, old.due_date, old.voucher_link, old.sent_by, old.sent_at, old.txid) then
+        old.gross_minor, old.due_date, old.voucher_link, old.sent_by, old.sent_at, old.txid,
+        old.found_before_sending) then
       raise exception 'what was sent for booking attempt % cannot change', old.id;
     end if;
     new.ended_at := clock_timestamp();
     return new;
   end if;
 
-  -- INSERT: a new attempt, before anything is sent.
-  if new.outcome is not null or new.reference is not null or new.refusal is not null
+  -- INSERT: a new attempt, before anything is sent. Or the record that DATEV already held the
+  -- invoice when ARGUS looked first: then it is booked at once and nothing is sent.
+  if new.found_before_sending then
+    if new.outcome is distinct from 'booked' or new.reference is null or not new.found_by_lookup
+       or new.refusal is not null then
+      raise exception 'an invoice DATEV already holds is recorded as booked, found by lookup';
+    end if;
+  elsif new.outcome is not null or new.reference is not null or new.refusal is not null
      or new.found_by_lookup then
     raise exception 'a booking attempt starts open, before DATEV answers';
   end if;
@@ -278,7 +290,7 @@ begin
   new.sent_by := a[1] || ':' || a[2];
   new.sent_at := clock_timestamp();
   new.txid := txid_current();
-  new.ended_at := null;
+  new.ended_at := case when new.found_before_sending then clock_timestamp() end;
   return new;
 end $$;
 drop trigger if exists datev_booking_guard on datev_booking;
@@ -298,8 +310,11 @@ security definer
 set search_path = pg_catalog, public, pg_temp as $$
 begin
   if tg_op = 'INSERT' then
+    -- Sent: it may have happened. Found before sending: DATEV already holds it, it happened.
     insert into audit_event (case_id, event_type, details)
-    values (new.case_id, 'datev_booking_sent',
+    values (new.case_id,
+            case when new.found_before_sending then 'booked_in_datev'
+                 else 'datev_booking_sent' end,
             jsonb_strip_nulls(jsonb_build_object(
               'booking_id', new.id, 'proposal_id', new.proposal_id,
               'decision_id', new.decision_id, 'vendor_account', new.vendor_account,
@@ -307,7 +322,8 @@ begin
               'document_number', new.document_number, 'document_date', new.document_date,
               'net_minor', new.net_minor, 'vat_minor', new.vat_minor,
               'gross_minor', new.gross_minor, 'due_date', new.due_date,
-              'voucher_link', new.voucher_link)));
+              'voucher_link', new.voucher_link, 'reference', new.reference,
+              'found_before_sending', case when new.found_before_sending then true end)));
     return null;
   end if;
   insert into audit_event (case_id, event_type, details)
@@ -384,7 +400,8 @@ create trigger audit_datev_booking_events before insert on audit_event
 grant select on datev_booking to argus_app;
 grant insert (case_id, proposal_id, decision_id, vendor_account, gl_account, tax_key,
               document_number, document_date, net_minor, vat_minor, gross_minor, due_date,
-              voucher_link) on datev_booking to argus_app;
+              voucher_link, outcome, reference, found_by_lookup, found_before_sending)
+  on datev_booking to argus_app;
 grant update (outcome, reference, found_by_lookup, refusal) on datev_booking to argus_app;
 """
 

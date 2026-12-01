@@ -45,7 +45,12 @@ from argus.cases.store import (
 )
 from argus.datev import DatevConnectGateway
 from argus.datev.fake import DEFAULT_CLIENT_ID, create_fake_datev
-from argus.datev.gateway import BookingOutcomeUnknown, BookingRejected, RejectionReason
+from argus.datev.gateway import (
+    BookingOutcomeUnknown,
+    BookingRejected,
+    DatevUnavailable,
+    RejectionReason,
+)
 from argus.datev.models import Account, Booking, BookingRecord, Posting
 from argus.documents.records import link_document_to_case
 from argus.documents.store import MemoryDocumentStore
@@ -360,17 +365,18 @@ def test_two_workers_cannot_both_send_one_case(
         _copy_attempt(db, first)
 
 
-def _open_attempt(db: Connection, case_id: int) -> None:
+def _open_attempt(db: Connection, case_id: int, *, found_before_sending: bool = False) -> None:
     """Start an attempt the way the job does, as if it stopped right after."""
     db.execute(
         text(
             """
             insert into datev_booking (case_id, proposal_id, decision_id, vendor_account,
                                        gl_account, tax_key, document_number, document_date,
-                                       net_minor, vat_minor, gross_minor, due_date, voucher_link)
+                                       net_minor, vat_minor, gross_minor, due_date, voucher_link,
+                                       found_before_sending)
             select c.id, p.id, d.id, c.partner_account, p.gl_account, p.tax_key,
                    c.document_number, date '2026-11-02', 10000, 1900, c.gross_minor,
-                   date '2026-12-02', 'argus-document:sha256:test'
+                   date '2026-12-02', 'argus-document:sha256:test', :found
             from invoice_case c
             join lateral (select * from account_proposal where case_id = c.id
                           order by id desc limit 1) p on true
@@ -379,7 +385,7 @@ def _open_attempt(db: Connection, case_id: int) -> None:
             where c.id = :id
             """
         ),
-        {"id": case_id},
+        {"id": case_id, "found": found_before_sending},
     )
 
 
@@ -753,6 +759,173 @@ def test_another_amount_under_the_same_number_goes_to_a_person(
     assert found.reason is ExceptionReason.BOOKING_ERROR
     assert "another amount" in found.detail
     assert attempts(app, case_id)[0].outcome == "unclear"
+
+
+# ------------------------------------------------------- look in DATEV before sending
+
+
+class BookedByHand:
+    """The gateway, plus postings a person made by hand in DATEV, and a count of what ARGUS
+    sends. It does not rely on DATEV refusing a repeated invoice number (IN-10)."""
+
+    def __init__(self, real: DatevConnectGateway) -> None:
+        self.real = real
+        self.by_hand: list[Posting] = []
+        self.sent = 0
+        self.unreachable = False
+
+    def book_by_hand(self, vendor: str, number: str, gross: str, day: date) -> None:
+        self.by_hand.append(
+            Posting(
+                account=int(vendor),
+                date=day,
+                document_number=number,
+                contra_account=4930,
+                tax_key="9",
+                gross=Decimal(gross),
+            )
+        )
+
+    def submit_booking(self, booking: Booking) -> BookingRecord:
+        self.sent += 1
+        return self.real.submit_booking(booking)
+
+    def list_postings(self, account: int, start: date, end: date) -> list[Posting]:
+        if self.unreachable:
+            raise DatevUnavailable("DATEV did not answer")
+        held = [p for p in self.by_hand if p.account == account and start <= p.date <= end]
+        return self.real.list_postings(account, start, end) + held
+
+    def list_vendors(self) -> list[Account]:
+        raise AssertionError("not used")
+
+    def get_vendor(self, number: int) -> Account | None:
+        raise AssertionError("not used")
+
+    def list_customers(self) -> list[Account]:
+        raise AssertionError("not used")
+
+    def get_customer(self, number: int) -> Account | None:
+        raise AssertionError("not used")
+
+    def get_booking(self, reference: str) -> BookingRecord | None:
+        raise AssertionError("not used")
+
+
+def december() -> date:
+    return date(2026, 12, 10)
+
+
+def number_of(app: Engine, case_id: int) -> str:
+    with app.connect() as connection:
+        number = get_case(connection, case_id).document_number
+    assert number
+    return number
+
+
+@pytest.mark.req("IN-10", "EX-01")
+def test_booked_by_hand_after_a_refusal_then_carry_on_sends_nothing(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    """Compliance review of PR 226: DATEV refuses the closed period, Benjamin books the invoice
+    by hand in December and picks "Fixed in DATEV, carry on". ARGUS must not book it again."""
+    case_id = approved_case(app, vendor, store)
+    gateway = BookedByHand(datev)
+    fake.put("/_fake/closed-until", json={"date": "2026-11-30"})
+    assert book_approved(app, gateway, cases=[case_id], live=always_live, today=december).refused
+    fake.put("/_fake/closed-until", json={"date": None})
+    gateway.book_by_hand(vendor, number_of(app, case_id), "119.00", date(2026, 12, 3))
+    found = open_exception_of(app, case_id)
+    with unit_of_work(app, BENJAMIN) as db:
+        resolve_exception(db, found.id, Outcome.FIXED_IN_DATEV, resolution="Booked by hand")
+
+    done = book_approved(app, gateway, cases=[case_id], live=always_live, today=december)
+
+    assert (done.booked, done.found_before_sending) == (1, 1)
+    assert gateway.sent == 1  # only the refused first try
+    assert bookings(fake) == []
+    case = get_case(app.connect(), case_id)
+    assert case.status is CaseStatus.BOOKED
+    assert case.datev_booking_ref == f"found:20260101:{vendor}:{case.document_number}"
+    refused, held = attempts(app, case_id)
+    assert (refused.outcome, held.outcome) == ("refused", "booked")
+    assert (held.found_by_lookup, held.found_before_sending) == (True, True)
+    kinds = [k for k, _ in events(app, case_id)]
+    assert kinds == ["datev_booking_sent", "datev_booking_refused", "booked_in_datev"]
+    last = events(app, case_id)[-1][1]
+    assert last["found_before_sending"] is True
+    assert last["reference"] == case.datev_booking_ref
+    assert last["voucher_link"].startswith(VOUCHER_PREFIX)
+
+
+@pytest.mark.req("IN-10")
+def test_booked_by_hand_before_argus_ever_sent_it_is_not_sent(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    case_id = approved_case(app, vendor, store)
+    gateway = BookedByHand(datev)
+    gateway.book_by_hand(vendor, number_of(app, case_id), "119.00", date(2026, 11, 2))
+
+    done = book_approved(app, gateway, cases=[case_id], live=always_live, today=december)
+
+    assert (done.booked, done.found_before_sending, gateway.sent) == (1, 1, 0)
+    assert get_case(app.connect(), case_id).status is CaseStatus.BOOKED
+    assert [k for k, _ in events(app, case_id)] == ["booked_in_datev"]
+
+
+@pytest.mark.req("IN-10", "EX-01")
+def test_held_by_datev_with_another_amount_goes_to_a_person_and_nothing_is_sent(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    case_id = approved_case(app, vendor, store)
+    gateway = BookedByHand(datev)
+    number = number_of(app, case_id)
+    gateway.book_by_hand(vendor, number, "11.90", date(2026, 12, 3))
+
+    done = book_approved(app, gateway, cases=[case_id], live=always_live, today=december)
+
+    assert (done.unclear, done.booked, gateway.sent) == (1, 0, 0)
+    assert attempts(app, case_id) == []
+    found = open_exception_of(app, case_id)
+    assert found.reason is ExceptionReason.BOOKING_ERROR
+    assert facts_of(app, found.id)["problem"] == "found_other_amount_before_sending"
+    assert "ARGUS sent nothing" in found.detail
+
+    # Benjamin corrects the amount in DATEV and carries on: taken as booked, still not sent.
+    gateway.by_hand = []
+    gateway.book_by_hand(vendor, number, "119.00", date(2026, 12, 3))
+    with unit_of_work(app, BENJAMIN) as db:
+        resolve_exception(db, found.id, Outcome.FIXED_IN_DATEV, resolution="Amount corrected")
+    again = book_approved(app, gateway, cases=[case_id], live=always_live, today=december)
+    assert (again.booked, again.found_before_sending, gateway.sent) == (1, 1, 0)
+    assert get_case(app.connect(), case_id).status is CaseStatus.BOOKED
+
+
+@pytest.mark.req("IN-10")
+def test_when_datev_cannot_be_asked_first_nothing_is_sent(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    case_id = approved_case(app, vendor, store)
+    gateway = BookedByHand(datev)
+    gateway.unreachable = True
+
+    done = book_approved(app, gateway, cases=[case_id], live=always_live, today=december)
+
+    assert (done.failed, done.booked, gateway.sent) == (1, 0, 0)
+    assert attempts(app, case_id) == []
+    assert get_case(app.connect(), case_id).status is CaseStatus.APPROVED
+
+
+def test_a_found_record_must_be_booked_and_found_by_lookup(
+    app: Engine, vendor: str, store: Any
+) -> None:
+    """The database refuses a "found before sending" row that is not a finished booking."""
+    case_id = approved_case(app, vendor, store)
+    with (
+        pytest.raises(CaseRuleBroken, match="already holds"),
+        unit_of_work(app, BOOKING_ACTOR) as db,
+    ):
+        _open_attempt(db, case_id, found_before_sending=True)
 
 
 # ------------------------------------------------------------------------ the voucher

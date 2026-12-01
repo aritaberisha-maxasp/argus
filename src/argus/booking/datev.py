@@ -12,6 +12,18 @@ second worker, a second sweep or a restart cannot send the same case again. DATE
 then recorded on the attempt in a short unit of work, never with DATEV called inside one
 (review of PR 79).
 
+**Look before every send.** Before any new attempt, also the first, ARGUS reads the vendor
+account's postings from the start of the invoice's fiscal year to today and looks for the
+document number (compliance review of PR 226). A person may have booked it by hand, for example
+after DATEV refused a closed period, and then picked "Fixed in DATEV, carry on". ARGUS does not
+rely on DATEV to refuse a repeated number (IN-10):
+
+- the number is there with the same gross amount: ARGUS records it as booked, found before
+  sending (event ``booked_in_datev``), and sends nothing;
+- the number is there with another amount: nothing is sent, the case goes to the exception
+  queue;
+- the number is not there: ARGUS sends it.
+
 **A lost answer.** When the gateway raises ``BookingOutcomeUnknown`` (DATEV may have booked it),
 or an attempt is still open from a run that stopped in between, ARGUS does not send again. It
 reads ``list_postings`` for the vendor account on the document date first (ADR 0002):
@@ -329,6 +341,7 @@ class BookingPass:
     not_sent: int = 0  # DATEV did not answer or does not hold it; the next pass sends it
     unclear: int = 0  # after a lost answer DATEV holds another amount; exception queue
     waiting: int = 0  # another currency (#44) or a credit note (#45)
+    found_before_sending: int = 0  # DATEV held it already, nothing sent (also counted in booked)
     failed: int = 0
 
 
@@ -378,6 +391,7 @@ def book_approved(
     *,
     cases: Collection[int] | None = None,
     live: Callable[[Engine], bool] = is_live,
+    today: Callable[[], date] = date.today,
 ) -> BookingPass:
     """Book every approved incoming invoice once (#41). Runs at the end of every live sweep,
     after the approval requests. A case that fails is logged and retried by the next pass.
@@ -387,17 +401,19 @@ def book_approved(
         work = _work(connection, cases)
     for item in work:
         try:
-            _book_one(engine, datev, item, result, live)
+            _book_one(engine, datev, item, result, live, today)
         except Exception:
             # The case ID only (NF-03).
             log.exception("Booking case %s failed, the next sweep retries", item.case_id)
             result.failed += 1
     if work:
         log.info(
-            "DATEV booking: %d booked (%d found after a lost answer), %d refused, %d stopped"
-            " before sending, %d not sent, %d unclear, %d waiting, %d failed",
+            "DATEV booking: %d booked (%d found after a lost answer, %d found before sending),"
+            " %d refused, %d stopped before sending, %d not sent, %d unclear, %d waiting,"
+            " %d failed",
             result.booked,
-            result.found_by_lookup,
+            result.found_by_lookup - result.found_before_sending,
+            result.found_before_sending,
             result.refused,
             result.stopped,
             result.not_sent,
@@ -414,6 +430,7 @@ def _book_one(
     item: _Work,
     result: BookingPass,
     live: Callable[[Engine], bool],
+    today: Callable[[], date],
 ) -> None:
     if item.booked_attempt is not None:
         # DATEV booked it, but the case was elsewhere when the answer came in.
@@ -440,16 +457,111 @@ def _book_one(
     if not live(engine):
         log.info("Case %s not booked, ARGUS runs in shadow mode", item.case_id)
         return
+    if _held_by_datev(engine, datev, item.case_id, prepared, result, today()):
+        return
     attempt = _start(engine, item.case_id, prepared)
     if attempt is None:
         return  # another worker started it first
     _send(engine, datev, attempt, prepared.booking, result)
 
 
+def _held_by_datev(
+    engine: Engine,
+    datev: DatevGateway,
+    case_id: int,
+    prepared: Prepared,
+    result: BookingPass,
+    today: date,
+) -> bool:
+    """Look in DATEV before sending (compliance review of PR 226). True when nothing may be
+    sent now: DATEV holds the number already, or could not be asked."""
+    booking = prepared.booking
+    day = booking.document_date
+    try:
+        postings = datev.list_postings(booking.account, date(day.year, 1, 1), max(day, today))
+    except DatevError:
+        log.warning("Case %s: DATEV could not be asked before sending, not sent", case_id)
+        result.failed += 1
+        return True
+    same_number = [p for p in postings if p.document_number == booking.document_number]
+    if not same_number:
+        return False
+    match = next((p for p in same_number if p.gross == booking.gross), None)
+    if match is not None:
+        reference = (
+            f"found:{fiscal_year_id(match.date)}:{booking.account}:{booking.document_number}"
+        )
+        if _record_found(engine, case_id, prepared, reference):
+            result.booked += 1
+            result.found_by_lookup += 1
+            result.found_before_sending += 1
+            log.info("Case %s was in DATEV already, recorded as booked, nothing sent", case_id)
+        return True
+    with unit_of_work(engine, BOOKING_ACTOR) as db:
+        open_exception(
+            db,
+            ExceptionReason.BOOKING_ERROR,
+            f"DATEV already holds invoice number {booking.document_number} on vendor account "
+            f"{booking.account}, but with another amount than {_eur(to_cents(booking.gross))}. "
+            "ARGUS sent nothing. Check in DATEV what was booked. If it is this invoice, correct "
+            "the amount there and pick “Fixed in DATEV, carry on”: ARGUS looks again and takes "
+            "it as booked once the amount matches. Otherwise reject the invoice.",
+            case_id=case_id,
+            facts={"problem": "found_other_amount_before_sending"},
+        )
+    log.warning("Case %s: DATEV holds its number with another amount, not sent", case_id)
+    result.unclear += 1
+    return True
+
+
+def _record_found(engine: Engine, case_id: int, prepared: Prepared, reference: str) -> bool:
+    """Record that DATEV holds the invoice already, and move the case to Booked."""
+    try:
+        with unit_of_work(engine, BOOKING_ACTOR) as db:
+            db.execute(
+                text(
+                    """
+                    insert into datev_booking (case_id, proposal_id, decision_id, vendor_account,
+                                               gl_account, tax_key, document_number,
+                                               document_date, net_minor, vat_minor, gross_minor,
+                                               due_date, voucher_link, outcome, reference,
+                                               found_by_lookup, found_before_sending)
+                    values (:case_id, :proposal_id, :decision_id, :vendor, :gl, :tax_key,
+                            :number, :day, :net, :vat, :gross, :due, :voucher, 'booked',
+                            :reference, true, true)
+                    """
+                ),
+                {**_attempt_values(case_id, prepared), "reference": reference},
+            )
+            _mark_booked(db, case_id, reference)
+    except DuplicateRefused:
+        log.info("Case %s already has a booking attempt", case_id)
+        return False
+    return True
+
+
+def _attempt_values(case_id: int, prepared: Prepared) -> dict[str, Any]:
+    booking = prepared.booking
+    return {
+        "case_id": case_id,
+        "proposal_id": prepared.proposal_id,
+        "decision_id": prepared.decision_id,
+        "vendor": str(booking.account),
+        "gl": str(booking.contra_account).zfill(4),
+        "tax_key": booking.tax_key,
+        "number": booking.document_number,
+        "day": booking.document_date,
+        "net": to_cents(booking.net),
+        "vat": to_cents(booking.vat),
+        "gross": to_cents(booking.gross),
+        "due": booking.due_date,
+        "voucher": booking.voucher_link,
+    }
+
+
 def _start(engine: Engine, case_id: int, prepared: Prepared) -> int | None:
     """Write the attempt and commit it, before anything is sent. None when the case already
     has an open or booked attempt (another worker)."""
-    booking = prepared.booking
     try:
         with unit_of_work(engine, BOOKING_ACTOR) as db:
             attempt: int = db.execute(
@@ -464,21 +576,7 @@ def _start(engine: Engine, case_id: int, prepared: Prepared) -> int | None:
                     returning id
                     """
                 ),
-                {
-                    "case_id": case_id,
-                    "proposal_id": prepared.proposal_id,
-                    "decision_id": prepared.decision_id,
-                    "vendor": str(booking.account),
-                    "gl": str(booking.contra_account).zfill(4),
-                    "tax_key": booking.tax_key,
-                    "number": booking.document_number,
-                    "day": booking.document_date,
-                    "net": to_cents(booking.net),
-                    "vat": to_cents(booking.vat),
-                    "gross": to_cents(booking.gross),
-                    "due": booking.due_date,
-                    "voucher": booking.voucher_link,
-                },
+                _attempt_values(case_id, prepared),
             ).scalar_one()
     except DuplicateRefused:
         log.info("Case %s already has a booking attempt", case_id)
@@ -636,7 +734,8 @@ _REFUSAL_TEXT: dict[RejectionReason, str] = {
     RejectionReason.PERIOD_CLOSED: (
         "DATEV refused the booking: the period of the invoice date {day} is closed. Book it by "
         "hand in the right period, or have the period opened in DATEV. Then pick “Fixed in "
-        "DATEV, carry on” if ARGUS should book it again, or reject the invoice."
+        "DATEV, carry on”, or reject the invoice. ARGUS looks in DATEV before it sends again: "
+        "an invoice booked by hand is taken as booked and not sent twice."
     ),
     RejectionReason.UNKNOWN_ACCOUNT: (
         "DATEV refused the booking: it does not know vendor account {account} or G/L account "
