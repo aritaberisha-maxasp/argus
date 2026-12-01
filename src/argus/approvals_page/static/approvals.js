@@ -596,6 +596,21 @@
         const link = document.getElementById(id);
         if (link) link.hidden = false;
       }
+      showMailboxLink();
+    }
+  }
+
+  // The fake mailbox page exists only in demo mode (#135). Its stylesheet is a fixed public
+  // file, so asking for it says whether to show the nav item without touching any data.
+  // Only finance and admin get here, like on the other pages (#223).
+  async function showMailboxLink() {
+    const link = document.getElementById("nav-mailbox");
+    if (!link) return;
+    try {
+      const response = await fetch("/mailbox/app.css", { method: "GET", cache: "no-store" });
+      if (response.ok) link.hidden = false;
+    } catch (e) {
+      // no demo mailbox here
     }
   }
 
