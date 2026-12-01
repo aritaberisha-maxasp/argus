@@ -13,6 +13,45 @@ Things that must be done before ARGUS works on the real accounts mailbox, the re
 ## Checks the team runs
 
 - [ ] **Graph paging link on the sandbox mailbox (#90).** Graph lists the Inbox 50 emails at a time. The tests use the link shape of our fake Graph and a few shapes real Graph is known to write, but only the real service shows which one it uses. Once the sandbox mailbox is connected (#65), the team puts at least 60 synthetic test emails in its Inbox and runs one sweep. Pass: the log line `Mailbox sweep: N in Inbox` shows the same number as the Inbox in Outlook, and there is no `refused Graph paging link` error. If that error shows up, it names the link's path: a developer adds that shape to `argus.intake.graph` with a test, and this check runs again before ARGUS reads the real accounts mailbox. While the link is refused, each sweep stops after the first page, so ARGUS also stops moving emails into its folders until the fix is deployed.
+- [ ] **One real Wise sandbox rate call (#39, PR 210, #216).** Must be done before the first live invoice in another currency than EUR. For such an invoice ARGUS asks Wise for the rate at the time of the first approval (`GET /v1/rates`), to see if it is above EUR 5,000 (AP-09). It sends the time as UTC to the second with no offset, for example `2026-11-26T19:03:12`. So far only the Wise stand in has seen that format, because no cloud session has a sandbox token (QA of PR 210). This check makes sure Wise accepts it and answers in the shape ARGUS reads.
+
+  **Who.** Arita, or an agent session Arita gives the Wise sandbox token to as the environment variable `WISE_SANDBOX_TOKEN` (for example a secret in the cloud environment settings). The token never goes into the repository, an issue, a PR, a thread or a log. The sandbox token is separate from the live one, and a read only token is enough.
+
+  **How.** Once PR 210 is merged, from a checkout of `main` with ARGUS installed (`pip install -e .`), run the code ARGUS itself uses:
+
+  ```bash
+  python - <<'EOF'
+  import os
+  from datetime import UTC, datetime, timedelta
+  from pydantic import SecretStr
+  from argus.intake.approvals import _rate_of, wise_time
+  from argus.wise.client import WiseClient
+
+  # A first approval 30 minutes ago. The rate call needs no profile, so 1 is a placeholder.
+  decided_at = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=30)
+  client = WiseClient(SecretStr(os.environ["WISE_SANDBOX_TOKEN"]), 1, "https://api.wise-sandbox.com")
+  answer = client.get_rate("USD", "EUR", at=wise_time(decided_at))
+  print("Wise answered:", answer)
+  rate, at = _rate_of(answer, "USD", decided_at)
+  print("ARGUS reads rate", rate, "at", at, "for", wise_time(decided_at))
+  EOF
+  ```
+
+  Without Python, this shows at least whether Wise accepts the time format (put in a time from the last hour):
+
+  ```bash
+  curl -s -w '\nHTTP %{http_code}\n' -H "Authorization: Bearer $WISE_SANDBOX_TOKEN" \
+    "https://api.wise-sandbox.com/v1/rates?source=USD&target=EUR&time=2026-11-26T19:03:12"
+  ```
+
+  **A good answer.** The script prints two lines. The first is Wise's answer with one rate, shaped like `{'rate': 0.94, 'source': 'USD', 'target': 'EUR', 'time': '2026-11-26T19:00:00+0000'}` (the sandbox rate need not be the real one). The second starts with `ARGUS reads rate`, with a time at most an hour before the time asked for. curl prints the same answer as a list in brackets, then `HTTP 200`.
+
+  **If it fails.** No invoice in another currency than EUR goes live until a fix is merged and this check passes. Until then such invoices only wait after the first approval; nothing is paid or booked wrong.
+  - `failed with 401`: the token is wrong or expired. Get a new sandbox token and try again; this says nothing about ARGUS yet.
+  - `failed with 400` (or any other 4xx): Wise refuses the time format. Try the curl call with `2026-11-26T19:03:12%2B0000`, `2026-11-26T19:03:12Z` and `2026-11-26T19:03`, and note which one Wise answers. In a typed URL the `+` of `+0000` must be written as `%2B`, or Wise gets a space instead. ARGUS's own client encodes it by itself, so `wise_time` uses the plain `+0000`. A developer then changes `wise_time` in `src/argus/intake/approvals.py` to that format, with a test, and this check runs again.
+  - `RateUnreadable` (Wise answered, but ARGUS cannot use the answer): the answer has another shape or time than ARGUS expects. A developer changes `_rate_of` in the same file to read it, with a test that uses the answer Wise really gave (without any account detail), and this check runs again.
+
+  Note the result as a comment on #39 (or the go live issue that follows it): date, the time format sent and whether Wise answered, never the token. Then tick this item.
 - [ ] Two weeks of shadow mode before ARGUS routes anything (#72). ARGUS starts in shadow mode on its own. See [docs/design/shadow-mode.md](../design/shadow-mode.md).
   - [ ] The folder list below is set as `ARGUS_SHADOW_FOLDERS` before the two weeks start.
   - [ ] After two weeks Arita opens the shadow report (`GET /intake/shadow-report`). Both lists of emails ARGUS would have sent to Other (`invoices_to_other` and `not_listed_to_other`) must be empty, and `warnings` must be empty too: a warning means a list may be empty for the wrong reason, for example because the folder list is missing or incomplete. If not, the thresholds (`ARGUS_SORTING_THRESHOLD_*`) are raised and the run goes on.
