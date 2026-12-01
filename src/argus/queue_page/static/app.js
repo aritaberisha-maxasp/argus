@@ -51,6 +51,7 @@
     approver_query: { label: "Approver question", one: "Approver question", many: "Approver questions", flag: true },
     transfer_to_remove: { label: "Remove in Wise", one: "Transfer to remove in Wise", many: "Transfers to remove in Wise", flag: true },
     tax_key_unconfirmed: { label: "No tax key?", one: "Blank tax key to confirm", many: "Blank tax keys to confirm" },
+    wise_rate_missing: { label: "No Wise rate", one: "Invoice without Wise rate", many: "Invoices without Wise rate" },
   };
 
   function reasonInfo(reason, text) {

@@ -169,6 +169,8 @@ _CARRY_ON: dict[ExceptionReason, tuple[Choice, ...]] = {
     ExceptionReason.BOOKING_ERROR: (FIXED_IN_DATEV,),
     # A person confirms the blank tax key, or rejects the invoice (#41).
     ExceptionReason.TAX_KEY_UNCONFIRMED: (NO_TAX_KEY_IS_RIGHT,),
+    # ARGUS ends it itself once it reads the Wise rate; carrying on would not bring it (#211).
+    ExceptionReason.WISE_RATE_MISSING: (),
 }
 # Reasons that never close the case from here.
 _NEVER_CLOSE = frozenset({ExceptionReason.PAYMENT_FAILED, ExceptionReason.TRANSFER_TO_REMOVE})
@@ -208,6 +210,11 @@ NOTES: dict[ExceptionReason, str] = {
     ExceptionReason.APPROVER_QUERY: (
         "To answer the approver's question, open it in the exception queue. The answer sends the"
         " invoice back to the approver, so this page can only reject the invoice."
+    ),
+    ExceptionReason.WISE_RATE_MISSING: (
+        "ARGUS keeps trying to read the Wise rate on every sweep. Once it has the rate, it"
+        " carries on by itself and checks the invoice against EUR 5,000, so this page can only"
+        " reject the invoice. If Wise keeps failing, ask the admin to check the Wise token."
     ),
     ExceptionReason.PAYMENT_FAILED: (
         "A failed payment cannot be resolved from this page yet. It depends on the payment run."

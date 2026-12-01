@@ -58,6 +58,7 @@ LABELS: dict[str, str] = {
     # duplicates, bank statements, reminders, audit copies
     "duplicate_of": "Duplicate of case",
     "currency": "Currency",
+    "first_approval_on": "First approval on",  # missing Wise rate (#211)
     "period": "Statement month",
     "differences": "Differences",
     "reason": "Why",
