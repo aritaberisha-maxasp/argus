@@ -32,7 +32,9 @@ def copy_repo(tmp_path: Path) -> Path:
         ".github/workflows/deploy.yml",
         ".github/workflows/infra-preview.yml",
         ".github/workflows/demo.yml",
+        ".github/workflows/recheck-ready-prs.yml",
         "tools/deploy.py",
+        "tools/recheck_ready_prs.py",
     ):
         target = tmp_path / relative
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -555,3 +557,62 @@ def test_secrets_read_any_other_way_fail(tmp_path: Path, expression: str) -> Non
     assert "infra-preview.yml reads a GitHub secret; Azure sign in must use OpenID Connect" in (
         check_pipeline.check(root)
     )
+
+
+RECHECK = ".github/workflows/recheck-ready-prs.yml"
+RECHECK_SCRIPT = "tools/recheck_ready_prs.py"
+
+
+@pytest.mark.parametrize(
+    ("relative", "old", "new", "problem"),
+    [
+        (
+            RECHECK,
+            "  workflow_dispatch:\n",
+            "  pull_request_target:\n  workflow_dispatch:\n",
+            "may only run on a push to main or by hand",
+        ),
+        (RECHECK, "      issues: read\n", "      issues: write\n", "job check may only hold"),
+        (RECHECK, "      contents: read\n", "      contents: write\n", "job check may only hold"),
+        (RECHECK, "permissions: {}\n", "permissions: write-all\n", "no permissions by default"),
+        (
+            RECHECK,
+            "          ref: main\n          persist-credentials: false",
+            "          ref: ${{ github.event.pull_request.head.sha }}\n"
+            "          persist-credentials: false",
+            "job apply may only check out main",
+        ),
+        (
+            RECHECK,
+            "          printf '%s' \"$FINDINGS\"",
+            "          git push origin HEAD\n          printf '%s' \"$FINDINGS\"",
+            "must not make a push",
+        ),
+        (
+            RECHECK_SCRIPT,
+            "    for number in applied.removed_from:\n",
+            '    github.post(f"/pulls/{finding.number}/reviews", {"event": "APPROVE"})\n'
+            "    for number in applied.removed_from:\n",
+            "must not make a review or approval",
+        ),
+        (
+            RECHECK_SCRIPT,
+            "    for number in applied.removed_from:\n",
+            '    github.post(f"/pulls/{finding.number}/merge", {})\n'
+            "    for number in applied.removed_from:\n",
+            "must not make a merge",
+        ),
+        (
+            RECHECK_SCRIPT,
+            '        return self._call("POST", path, body)\n',
+            '        return self._call("PATCH", path, body)\n',
+            "must not make a change to a PR",
+        ),
+    ],
+)
+def test_the_recheck_can_only_read_code_and_change_labels(
+    tmp_path: Path, relative: str, old: str, new: str, problem: str
+) -> None:
+    root = copy_repo(tmp_path)
+    edit(root, relative, lambda s: s.replace(old, new, 1))
+    assert any(problem in p for p in check_pipeline.check(root))
