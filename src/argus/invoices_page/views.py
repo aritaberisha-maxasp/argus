@@ -107,6 +107,8 @@ class CaseRow:
     payment_text: str | None = None
     # Held back from payment runs by a person (PY-10, #47).
     payment_hold: bool = False
+    # When the newest request was escalated to finance after 5 working days (#40), or None.
+    escalated_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -143,6 +145,7 @@ _LIST_HEAD = (
            x.id as exception_id, x.reason as exception_reason,
            a.gl_account, a.tax_key, q.recipient_name as approval_to,
            q.sent_at as approval_sent_at, k.decision, k.decided_by_name, k.decided_at,
+           n.sent_at as escalated_at,
            """
     + PAYMENT_STATE_SQL
     + """ as payment_state, c.payment_hold
@@ -160,11 +163,15 @@ _OPEN_EXCEPTION = """
       order by p.id desc limit 1
     ) a on true
     left join lateral (
-      select q.id, q.recipient_name, q.sent_at from approval_request q
+      select q.id, q.recipient_name, q.sent_at,
+             coalesce(q.clock_from, q.sent_at) as clock from approval_request q
       where q.case_id = c.id
       order by q.id desc limit 1
     ) q on true
     left join approval_decision k on k.request_id = q.id
+    left join approval_nudge n
+      on n.case_id = c.id and n.clock_from = q.clock and n.kind = 'escalation'
+      and n.sent_at is not null
     """
 _LIST_TAIL = " order by d.received_at desc, c.id desc limit :limit"
 _COUNT_HEAD = "select c.status, count(*) as n "
@@ -270,6 +277,7 @@ def _row(r: Any) -> CaseRow:
         payment_state=payment,
         payment_hold=bool(r["payment_hold"]),
         payment_text=PAYMENT_TEXT[payment] if payment else None,
+        escalated_at=r["escalated_at"],
     )
 
 

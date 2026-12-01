@@ -46,6 +46,8 @@
     no_account_proposal: { label: "No G/L account", one: "No G/L account", many: "No G/L accounts" },
     approver_absent: { label: "Approver away", one: "Approver away", many: "Approvers away" },
     approver_address_outside: { label: "Approver address", one: "Outside approver address", many: "Outside approver addresses" },
+    second_approver_missing: { label: "No second approver", one: "No second approver", many: "No second approver" },
+    second_approver_same_person: { label: "Same person", one: "Both approvals by one person", many: "Both approvals by one person" },
     approver_query: { label: "Approver question", one: "Approver question", many: "Approver questions", flag: true },
     transfer_to_remove: { label: "Remove in Wise", one: "Transfer to remove in Wise", many: "Transfers to remove in Wise", flag: true },
   };
@@ -95,6 +97,12 @@
     });
     for (const part of format.formatToParts(moment)) out[part.type] = part.value;
     return { day: out.day + "." + out.month + "." + out.year, time: out.hour + ":" + out.minute };
+  }
+
+  // When a waiting invoice went to finance after 5 working days (#40).
+  function escalatedOn(iso) {
+    const at = berlin(new Date(iso));
+    return at.day + ", " + at.time;
   }
 
   function money(cents, currency) {
@@ -650,6 +658,8 @@
         ["Kind", words(c.kind)],
         ["Status", words(c.status)],
         ["Goes back to", words(c.resume_status)],
+        // Waited 5 working days for a decision and went to finance (#40).
+        ["Escalated", c.escalated_at ? escalatedOn(c.escalated_at) : null],
         ["Document number", c.document_number],
         ["Amount", money(c.gross_cents, c.currency)],
       ])));

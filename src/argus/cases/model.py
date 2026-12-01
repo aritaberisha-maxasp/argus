@@ -69,6 +69,13 @@ class ExceptionReason(StrEnum):
     # The approver sent the invoice back with a question instead of deciding. Benjamin answers
     # it on the queue page, and the invoice goes back to the same approver (#192).
     APPROVER_QUERY = "approver_query"
+    # An invoice above EUR 5,000 needs Benjamin's second approval, but no second approver is
+    # set, or he is marked away (#39, AP-09). A person carries on once he can be asked.
+    SECOND_APPROVER_MISSING = "second_approver_missing"
+    # The second approver gave the first approval himself, as the vendor's approver. Once a
+    # person lets the case carry on, he may give the second approval too, marked "same person"
+    # (Arita on #39, 23 Nov).
+    SECOND_APPROVER_SAME_PERSON = "second_approver_same_person"
     # A hold or a direct debit flag reached an invoice after its payment run was handed to Wise.
     # ARGUS cannot pull the transfer back (NF-04): Benjamin removes it in Wise, then ends this
     # as put back in the pool (#47).

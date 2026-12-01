@@ -61,6 +61,7 @@ from argus.db.mode import DatabaseModeError
 from argus.db.mode import check_database_for_mode as _check_database_for_mode
 from argus.documents.store import AzureDocumentStore
 from argus.intake.accounts import chart_from_env
+from argus.intake.approval_reminders import stored_nudges
 from argus.intake.approvals import Approvals, stored_requests
 from argus.intake.digest import (
     APP_URL_ENV,
@@ -85,6 +86,7 @@ from argus.secrets import EnvironmentSecretStore
 from argus.sorting import SortingConfig
 from argus.sorting.config import Thresholds
 from argus.sorting.language_model import AzureOpenAIModel
+from argus.wise.client import WiseClient
 
 log = logging.getLogger("argus.intake.jobs")
 
@@ -412,8 +414,8 @@ def _approvals(
     own_domain: str,
 ) -> Approvals | None:
     """The approval request client and the app's address for the link (#191), or None while
-    ``ARGUS_APP_URL`` is not set: checked invoices then wait in Received. Requests go only to
-    addresses at ``own_domain``."""
+    ``ARGUS_APP_URL`` is not set: checked invoices then wait in Received. Requests, reminders
+    and escalations (#40) go only to addresses at ``own_domain``."""
     if not environ.get(APP_URL_ENV, "").strip():
         log.info("ARGUS_APP_URL is not set, so checked invoices wait in Received")
         return None
@@ -422,9 +424,34 @@ def _approvals(
         calls=APPROVAL_REQUEST_CALLS,
         approval_lookup=stored_requests(engine, app_url),
         approval_domain=own_domain,
+        nudge_lookup=stored_nudges(engine, app_url),
     )
     resources.callback(client.close)
-    return Approvals(client, app_url, own_domain)
+    # Reminders go through the same client; escalations go to Benjamin at the digest address
+    # (#40). Without ARGUS_DIGEST_TO only reminders go out.
+    if not connections.digest_to:
+        log.info("ARGUS_DIGEST_TO is not set, so waiting invoices are not escalated")
+    return Approvals(
+        client,
+        app_url,
+        own_domain,
+        nudges=client,
+        escalate_to=connections.digest_to,
+        rates=_wise_rates(connections, resources),
+    )
+
+
+def _wise_rates(connections: Connections, resources: ExitStack) -> WiseClient | None:
+    """The Wise client that reads the rate for a first approval in another currency (#39), or
+    None while Wise is not set: such invoices then wait after the first approval. It only reads
+    rates here; the Wise allowlist holds the rest (NF-04)."""
+    try:
+        client = connections.wise_client()
+    except (NotConnected, ConnectionSettingsError):
+        log.info("Wise is not set, so invoices in another currency wait after the first approval")
+        return None
+    resources.callback(client.close)
+    return client
 
 
 def _datev_gateway(connections: Connections) -> tuple[DatevConnectGateway, httpx.Client] | None:

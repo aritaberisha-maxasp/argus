@@ -55,7 +55,7 @@ Every statement can run twice. A downgrade keeps everything when a run or a choi
 because they are part of the audit trail (NF-01).
 
 Revision ID: 0027
-Revises: 0022
+Revises: 0024
 Create Date: 2026-11-30
 """
 
@@ -64,8 +64,7 @@ from alembic import op
 from argus.db import run_script
 
 revision = "0027"
-# Rechain to "0024" once PR 210 (0023) and PR 212 (0024) are merged, see the PR description.
-down_revision = "0022"
+down_revision = "0024"
 branch_labels = None
 depends_on = None
 
