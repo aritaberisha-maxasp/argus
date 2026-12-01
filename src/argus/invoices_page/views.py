@@ -18,6 +18,9 @@ Where each column comes from:
   exception queue.
 - **G/L account and tax key**: the current proposal of an incoming invoice or credit note
   (#37, ``account_proposal``), for the vendor account the case has now.
+- **Payment**: for a booked incoming invoice or credit note, whether it waits in the payment
+  pool or is left out because it is paid by direct debit (#46). Read with the same rule as the
+  pool itself (:mod:`argus.payments.pool`), at the moment the page is read.
 - **Approval**: who the newest approval request went to and when it was emailed (#191,
   ``approval_request``), while the case waits for approval. Once the person decided (#38,
   ``approval_decision``): approved or rejected, by whom and when.
@@ -32,6 +35,7 @@ from typing import Any
 from sqlalchemy import Connection, text
 
 from argus.cases.model import CaseKind, CaseStatus, ExceptionReason
+from argus.payments.pool import PAYMENT_STATE_SQL, PAYMENT_TEXT, PaymentState
 from argus.queue_page.views import REASON_TEXT
 
 # The most rows one answer holds. The page says when there are more, so nobody thinks the list
@@ -97,6 +101,10 @@ class CaseRow:
     decision: str | None = None
     decided_by_name: str | None = None
     decided_at: datetime | None = None
+    # For a booked incoming invoice or credit note: in the payment pool, or left out because it
+    # is paid by direct debit (#46). None for every other case.
+    payment_state: PaymentState | None = None
+    payment_text: str | None = None
     # When the newest request was escalated to finance after 5 working days (#40), or None.
     escalated_at: datetime | None = None
 
@@ -124,7 +132,8 @@ _BASE = """
 """
 
 
-_LIST_HEAD = """
+_LIST_HEAD = (
+    """
     select c.id, c.kind, c.status, c.resume_status, c.closed_reason, c.partner_account,
            c.document_number, coalesce(c.gross_minor, b.amount_minor) as gross_minor,
            coalesce(c.currency, b.wise_balance_currency) as currency,
@@ -134,8 +143,12 @@ _LIST_HEAD = """
            x.id as exception_id, x.reason as exception_reason,
            a.gl_account, a.tax_key, q.recipient_name as approval_to,
            q.sent_at as approval_sent_at, k.decision, k.decided_by_name, k.decided_at,
-           n.sent_at as escalated_at
+           n.sent_at as escalated_at,
+           """
+    + PAYMENT_STATE_SQL
+    + """ as payment_state
     """
+)
 _OPEN_EXCEPTION = """
     left join lateral (
       select e.id, e.reason from exception_item e
@@ -231,6 +244,7 @@ def case_rows(connection: Connection, f: CaseFilter | None = None) -> CaseList:
 def _row(r: Any) -> CaseRow:
     status = CaseStatus(r["status"])
     reason = ExceptionReason(r["exception_reason"]) if r["exception_reason"] else None
+    payment = PaymentState(r["payment_state"]) if r["payment_state"] else None
     return CaseRow(
         case_id=r["id"],
         kind=CaseKind(r["kind"]),
@@ -258,6 +272,8 @@ def _row(r: Any) -> CaseRow:
         decision=r["decision"],
         decided_by_name=r["decided_by_name"],
         decided_at=r["decided_at"],
+        payment_state=payment,
+        payment_text=PAYMENT_TEXT[payment] if payment else None,
         escalated_at=r["escalated_at"],
     )
 

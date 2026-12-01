@@ -23,6 +23,9 @@ What each step shows:
 - **Chain number and hash**: so an auditor can match each step with the nightly copy of the
   audit log (#83). The file also says whether the whole hash chain was intact when it was made,
   and that the comment of a resolved exception and the name are not covered by the hash.
+- **Payment pool**: a booked incoming invoice or credit note says whether it waits in the payment
+  pool or is left out because it is paid by direct debit (#46). Nothing is logged when a case
+  enters the pool, so this is read from the case as it is now, next to its status.
 - **Bank transactions**: their receipt is the bank statement, so the trail also holds the
   statement's own events and those of the email that brought it.
 
@@ -383,6 +386,15 @@ def _cell(value: Any) -> str:
     return out
 
 
+def status_now(case: CaseRow) -> str:
+    """The status in words, with where a booked incoming case stands for payment (#46), for
+    example "Booked, in the payment pool". The pool is read, not logged, so this is where the
+    trail shows it."""
+    if case.payment_text:
+        return f"{case.status_text}, {case.payment_text[0].lower()}{case.payment_text[1:]}"
+    return case.status_text
+
+
 def _steps(count: int) -> str:
     return "1 step" if count == 1 else f"{count} steps"
 
@@ -411,7 +423,7 @@ def trail_file(
     )
     writer.writerow([_cell(NOT_HASHED)])
     writer.writerow(
-        [_cell(f"Status now: {case.status_text}, {_steps(len(trail.steps))}")]
+        [_cell(f"Status now: {status_now(case)}, {_steps(len(trail.steps))}")]
         + ([_cell(f"Only the first {MAX_STEPS} steps are in this file")] if trail.truncated else [])
     )
     writer.writerow([])
