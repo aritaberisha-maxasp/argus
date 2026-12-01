@@ -18,21 +18,22 @@ document number (compliance review of PR 226). A person may have booked it by ha
 after DATEV refused a closed period, and then picked "Fixed in DATEV, carry on". ARGUS does not
 rely on DATEV to refuse a repeated number (IN-10):
 
-- the number is there with the same gross amount: ARGUS records it as booked, found before
-  sending (event ``booked_in_datev``), and sends nothing;
-- the number is there with another amount: nothing is sent, the case goes to the exception
-  queue;
+- the number is there with the same gross amount on the same G/L account: ARGUS records it as
+  booked, found before sending (event ``booked_in_datev``), and sends nothing;
+- the number is there with another amount or G/L account (or it is a payment): nothing is
+  sent, the case goes to the exception queue;
 - the number is not there: ARGUS sends it.
 
 **A lost answer.** When the gateway raises ``BookingOutcomeUnknown`` (DATEV may have booked it),
 or an attempt is still open from a run that stopped in between, ARGUS does not send again. It
 reads ``list_postings`` for the vendor account on the document date first (ADR 0002):
 
-- the document number is there with the same gross amount: the case is booked. Postings carry
+- the document number is there with the same gross amount on the same G/L account: the case
+  is booked. Postings carry
   no booking ID in the assumed API, so the reference is ``found:<fiscal year>:<account>:<document
   number>``, which names the booking in DATEV just as well (account and number are unique);
-- the number is there with another amount: the case goes to the exception queue (a person
-  checks in DATEV);
+- the number is there with another amount or G/L account: the case goes to the exception queue
+  (a person checks in DATEV);
 - the number is not there: the attempt ends as not sent, and the next sweep sends it again.
 
 **What stops a booking.** Each goes to the exception queue with a sentence for Benjamin, who
@@ -86,7 +87,7 @@ from argus.datev.gateway import (
     DatevUnavailable,
     RejectionReason,
 )
-from argus.datev.models import Booking, BookingKind
+from argus.datev.models import Booking, BookingKind, Posting
 from argus.intake.accounts import ProposalSource, current_proposal
 from argus.intake.mode import is_live
 from argus.reading.text_rules import parse_amount
@@ -495,7 +496,10 @@ def _held_by_datev(
     same_number = [p for p in postings if p.document_number == booking.document_number]
     if not same_number:
         return False
-    match = next((p for p in same_number if p.gross == booking.gross), None)
+    match = next(
+        (p for p in same_number if _is_this_booking(p, booking.gross, booking.contra_account)),
+        None,
+    )
     if match is not None:
         reference = (
             f"found:{fiscal_year_id(match.date)}:{booking.account}:{booking.document_number}"
@@ -511,14 +515,17 @@ def _held_by_datev(
             db,
             ExceptionReason.BOOKING_ERROR,
             f"DATEV already holds invoice number {booking.document_number} on vendor account "
-            f"{booking.account}, but with another amount than {_eur(to_cents(booking.gross))}. "
-            "ARGUS sent nothing. Check in DATEV what was booked. If it is this invoice, correct "
-            "the amount there and pick “Fixed in DATEV, carry on”: ARGUS looks again and takes "
-            "it as booked once the amount matches. " + REJECT_ONLY,
+            f"{booking.account}, but with another amount or G/L account than "
+            f"{_eur(to_cents(booking.gross))} on {str(booking.contra_account).zfill(4)}. It may "
+            "also be a payment under the same number. ARGUS sent nothing. Check in DATEV what "
+            "was booked. If this invoice was booked by hand, correct the amount or account "
+            "there; if it was never booked, book it by hand. Then pick “Fixed in DATEV, carry "
+            "on”: ARGUS looks again and takes it as booked once amount and G/L account match. "
+            + REJECT_ONLY,
             case_id=case_id,
             facts={"problem": "found_other_amount_before_sending"},
         )
-    log.warning("Case %s: DATEV holds its number with another amount, not sent", case_id)
+    log.warning("Case %s: DATEV holds its number, other amount or account, not sent", case_id)
     result.unclear += 1
     return True
 
@@ -646,8 +653,8 @@ def _look_up(engine: Engine, datev: DatevGateway, attempt: int, result: BookingP
     with engine.connect() as connection:
         sent = connection.execute(
             text(
-                "select case_id, vendor_account, document_number, document_date, gross_minor"
-                " from datev_booking where id = :id and outcome is null"
+                "select case_id, vendor_account, gl_account, document_number, document_date,"
+                " gross_minor from datev_booking where id = :id and outcome is null"
             ),
             {"id": attempt},
         ).one_or_none()
@@ -663,7 +670,7 @@ def _look_up(engine: Engine, datev: DatevGateway, attempt: int, result: BookingP
         return
     same_number = [p for p in postings if p.document_number == sent.document_number]
     gross = from_cents(sent.gross_minor)
-    if any(p.gross == gross for p in same_number):
+    if any(_is_this_booking(p, gross, int(sent.gl_account)) for p in same_number):
         reference = (
             f"found:{fiscal_year_id(sent.document_date)}:{sent.vendor_account}"
             f":{sent.document_number}"
@@ -683,10 +690,11 @@ def _look_up(engine: Engine, datev: DatevGateway, attempt: int, result: BookingP
                 ExceptionReason.BOOKING_ERROR,
                 f"ARGUS sent this invoice to DATEV, but the answer got lost. DATEV now holds "
                 f"invoice number {sent.document_number} on vendor account "
-                f"{sent.vendor_account}, but with another amount than {_eur(sent.gross_minor)}. "
-                "Check in DATEV what was booked and correct it there. Then pick “Fixed in "
-                "DATEV, carry on”: ARGUS looks again and takes it as booked once the amount "
-                "matches, so it is never booked twice. " + REJECT_ONLY,
+                f"{sent.vendor_account}, but with another amount or G/L account than "
+                f"{_eur(sent.gross_minor)} on {sent.gl_account}. Check in DATEV what was "
+                "booked and correct it there. Then pick “Fixed in DATEV, carry on”: ARGUS looks "
+                "again and takes it as booked once amount and G/L account match, so it is never "
+                "booked twice. " + REJECT_ONLY,
                 case_id=sent.case_id,
                 facts={"problem": "found_other_amount", "booking_id": attempt},
             )
@@ -696,6 +704,13 @@ def _look_up(engine: Engine, datev: DatevGateway, attempt: int, result: BookingP
     _not_sent(engine, attempt)
     log.info("Case %s is not in DATEV after a lost answer, the next sweep sends it", sent.case_id)
     result.not_sent += 1
+
+
+def _is_this_booking(posting: Posting, gross: Decimal, gl_account: int) -> bool:
+    """A posting in DATEV is this invoice's booking only with the same gross amount on the same
+    G/L account. A payment under the same number and amount goes to the bank account, so it is
+    never taken for the booking (compliance re-check of PR 226)."""
+    return posting.gross == gross and posting.contra_account == gl_account
 
 
 def _not_sent(engine: Engine, attempt: int) -> None:

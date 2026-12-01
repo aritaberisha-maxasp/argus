@@ -774,13 +774,15 @@ class BookedByHand:
         self.sent = 0
         self.unreachable = False
 
-    def book_by_hand(self, vendor: str, number: str, gross: str, day: date) -> None:
+    def book_by_hand(
+        self, vendor: str, number: str, gross: str, day: date, contra_account: int = 4930
+    ) -> None:
         self.by_hand.append(
             Posting(
                 account=int(vendor),
                 date=day,
                 document_number=number,
-                contra_account=4930,
+                contra_account=contra_account,
                 tax_key="9",
                 gross=Decimal(gross),
             )
@@ -959,6 +961,25 @@ def test_a_corrected_amount_after_a_lost_answer_is_linked_not_booked_again(
     assert bookings(fake) == []
     assert get_case(app.connect(), case_id).status is CaseStatus.BOOKED
     assert [a.outcome for a in attempts(app, case_id)] == ["unclear", "booked"]
+
+
+@pytest.mark.req("IN-10", "EX-01")
+def test_a_payment_under_the_same_number_and_amount_is_not_taken_for_the_booking(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    """Compliance re-check of PR 226: a manual payment on the bank account (1200) carries the
+    invoice number and amount. It is not this invoice's booking on G/L account 4930, so ARGUS
+    does not mark the case booked; a person checks, and nothing is sent."""
+    case_id = approved_case(app, vendor, store)
+    gateway = BookedByHand(datev)
+    gateway.book_by_hand(vendor, number_of(app, case_id), "119.00", date(2026, 12, 3), 1200)
+
+    done = book_approved(app, gateway, cases=[case_id], live=always_live, today=december)
+
+    assert (done.booked, done.unclear, gateway.sent) == (0, 1, 0)
+    assert attempts(app, case_id) == []
+    found = open_exception_of(app, case_id)
+    assert "may also be a payment" in found.detail
 
 
 @pytest.mark.req("IN-10")
