@@ -21,7 +21,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import Engine, text
 
 from argus.app import create_app as create_argus
-from argus.approvals_page.decide import Choice, decide
+from argus.approvals_page.decide import Choice, NotWaiting, decide
 from argus.approvals_page.views import approval_view
 from argus.approvers.table import (
     ChangedBy,
@@ -36,6 +36,7 @@ from argus.auth import Role
 from argus.cases.model import Actor, CaseKind, CaseStatus, ExceptionReason, Outcome
 from argus.cases.store import (
     CaseRuleBroken,
+    change_case,
     correct_case,
     create_case,
     get_case,
@@ -108,7 +109,7 @@ def approvals_with(app: Engine, fake: FastAPI, rates: Rates | None = None) -> Ap
         approval_lookup=stored_requests(app, APP_URL),
         approval_domain=DOMAIN,
     )
-    return Approvals(client, APP_URL, DOMAIN, rates)
+    return Approvals(client, APP_URL, DOMAIN, rates=rates)
 
 
 def person(app: Engine, name: str) -> tuple[str, str]:
@@ -852,3 +853,107 @@ def test_the_lock_holds_while_the_case_is_in_the_exception_queue(
         )
     with app.connect() as db:
         assert get_case(db, case_id).gross_cents == 900_000
+
+
+# ------------------------------------------------- new requests for a waiting case (#40)
+
+
+def _move_vendor(app: Engine, case_id: int) -> tuple[str, str]:
+    """The case moves to another vendor, whose approver enters the account on the page."""
+    other, approver = vendor(app)
+    with unit_of_work(app, Actor.system("vendor-match")) as db:
+        change_case(db, case_id, partner_account=other)
+    return other, approver
+
+
+def _new_vendor_account(app: Engine, case_id: int, other: str, approver: str) -> None:
+    with unit_of_work(app, actor_of(app, approver)) as db:
+        db.execute(
+            text(
+                "insert into account_proposal (case_id, vendor_account, gl_account, tax_key,"
+                " chart, source, proposed_by_name, reason)"
+                " values (:c, :v, '4980', '9', 'SKR03', 'person', 'Alice Approver', 'New vendor')"
+            ),
+            {"c": case_id, "v": other},
+        )
+
+
+@pytest.mark.req("AP-06", "AP-09")
+@pytest.mark.usefixtures("live")
+def test_a_waiting_second_request_is_not_sent_to_the_vendors_approver(
+    app: Engine, fake: FastAPI, benjamin: str
+) -> None:
+    approvals = approvals_with(app, fake)
+    account, _ = vendor(app)
+    case_id = waiting_case(app, approvals, account, 650_000)
+    page_decides(app, case_id)
+    request_approvals(app, approvals, cases=[case_id])
+    second = newest(app, case_id)
+
+    again = request_approvals(app, approvals, cases=[case_id])
+
+    assert again.renewed == 0
+    assert newest(app, case_id)["id"] == second["id"]
+    assert (second["step"], second["recipient_id"]) == ("second", benjamin)
+    with pytest.raises(CaseRuleBroken, match="kept its vendor"), unit_of_work(app, JOB) as db:
+        db.execute(
+            text("insert into approval_request (case_id, renews_id) values (:c, :o)"),
+            {"c": case_id, "o": second["id"]},
+        )
+
+
+@pytest.mark.req("AP-06", "AP-09")
+@pytest.mark.usefixtures("live")
+def test_a_vendor_change_after_the_first_approval_asks_the_new_vendors_approver_first(
+    app: Engine, fake: FastAPI, benjamin: str
+) -> None:
+    # QA note on PR 210: this case used to stay stuck in Awaiting approval.
+    approvals = approvals_with(app, fake)
+    account, alice = vendor(app)
+    case_id = waiting_case(app, approvals, account, 650_000)
+    page_decides(app, case_id)
+    other, approver = _move_vendor(app, case_id)
+
+    result = request_approvals(app, approvals, cases=[case_id])
+
+    assert (result.renewed, result.second_requested) == (1, 0)
+    new = newest(app, case_id)
+    assert (new["step"], new["recipient_id"], new["vendor_account"]) == ("first", approver, other)
+    assert new["renew_reason"] == "vendor_changed"
+    assert new["after_decision_id"] is None and new["same_person"] is False
+    assert status_of(app, case_id) is CaseStatus.AWAITING_APPROVAL
+
+    _new_vendor_account(app, case_id, other, approver)
+    assert page_decides(app, case_id) is CaseStatus.AWAITING_APPROVAL
+    then = request_approvals(app, approvals, cases=[case_id])
+    assert then.second_requested == 1
+    assert (newest(app, case_id)["step"], newest(app, case_id)["recipient_id"]) == (
+        "second",
+        benjamin,
+    )
+    assert page_decides(app, case_id) is CaseStatus.APPROVED
+    deciders = [e["actor"] for e in events_of(app, case_id, "approval_decided")]
+    assert deciders == [alice, approver, benjamin]
+
+
+@pytest.mark.req("AP-06", "AP-09")
+@pytest.mark.usefixtures("live")
+def test_a_vendor_change_while_the_second_request_waits_starts_again_at_the_first(
+    app: Engine, fake: FastAPI, benjamin: str
+) -> None:
+    approvals = approvals_with(app, fake)
+    account, _ = vendor(app)
+    case_id = waiting_case(app, approvals, account, 650_000)
+    page_decides(app, case_id)
+    request_approvals(app, approvals, cases=[case_id])
+    second = newest(app, case_id)
+    _, approver = _move_vendor(app, case_id)
+
+    result = request_approvals(app, approvals, cases=[case_id])
+
+    assert result.renewed == 1
+    new = newest(app, case_id)
+    assert (new["step"], new["recipient_id"], new["renews_id"]) == ("first", approver, second["id"])
+    # Benjamin's old request can no longer be decided: only the newest one can.
+    with pytest.raises(NotWaiting), unit_of_work(app, actor_of(app, benjamin)) as db:
+        decide(db, case_id, second["id"], Choice.APPROVE, None, None)
