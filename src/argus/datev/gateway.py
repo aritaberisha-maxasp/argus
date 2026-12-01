@@ -40,6 +40,9 @@ class RejectionReason(StrEnum):
     UNKNOWN_ACCOUNT = "unknown_account"
     DUPLICATE_DOCUMENT_NUMBER = "duplicate_document_number"
     INVALID = "invalid"
+    # Refused by the gateway itself, never sent: a vendor invoice booking needs its voucher
+    # (BK-03, GoBD; #41).
+    NO_VOUCHER_LINK = "no_voucher_link"
 
 
 class BookingRejected(DatevError):
@@ -81,7 +84,8 @@ class DatevGateway(Protocol):
         Raises BookingRejected when DATEV refuses it, DatevUnavailable when it was
         not sent, and BookingOutcomeUnknown when it was sent but the answer got lost.
         A booking on a vendor or customer account that DATEV does not hold is
-        rejected without being sent (VM-01, VM-03).
+        rejected without being sent (VM-01, VM-03), and so is a booking on a vendor
+        account without a voucher link (BK-03).
         """
         ...
 

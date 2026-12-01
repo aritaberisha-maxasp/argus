@@ -150,8 +150,12 @@ class _FiscalYears(BaseModel):
 
 
 def create_fake_datev(
-    data: FakeDatevData | None = None, client_id: str = DEFAULT_CLIENT_ID
+    data: FakeDatevData | None = None,
+    client_id: str = DEFAULT_CLIENT_ID,
+    first_sequence: int = 1,
 ) -> FastAPI:
+    """``first_sequence`` numbers the first booking. Tests that share one database start each
+    fake at a number of its own, so DATEV references never repeat between them (#41)."""
     state = _State(seed=data or load_fixtures())
     state.reset()
     lock = threading.Lock()
@@ -256,7 +260,7 @@ def create_fake_datev(
                 "duplicate_document_number",
                 f"document number {document} is already booked on account {account}",
             )
-        sequence_id = f"{len(state.sequences) + 1:06d}"
+        sequence_id = f"{len(state.sequences) + first_sequence:06d}"
         sequence = {
             "id": sequence_id,
             "fiscal_year": fiscal_year,

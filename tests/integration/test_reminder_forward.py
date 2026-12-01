@@ -47,7 +47,7 @@ from argus.intake.reminders import (
 from argus.intake.sweep import SWEEP_ACTOR, DocumentArchive, see, store
 from argus.sorting import Attachment, Category, EmailToSort, Route, SortingDecision
 from standins.graph.app import MAILBOX, Mailbox, create_app
-from tests.integration.approval_helpers import decide, prepare_for_approval
+from tests.integration.approval_helpers import book, decide, prepare_for_approval
 from tests.unit.intake.graph_helpers import BASE_URL, TOKEN, StaticTokens, standin_transport
 from tests.unit.sorting_helpers import EMAILS, decision_for, read_fixture_email
 
@@ -666,6 +666,9 @@ def test_paid_invoices_and_our_own_invoices_are_not_marked(app: Engine) -> None:
                 assert decide(db, paid)
                 continue
             ref = f"DATEV-27-{paid}" if to is CaseStatus.BOOKED else None
+            if to is CaseStatus.BOOKED:
+                assert book(db, paid, ref)  # as the booking job does (#41)
+                continue
             assert move_case(db, paid, expected=case.status, to=to, datev_booking_ref=ref)
     outgoing = new_invoice(app, number, CaseKind.OUTGOING_INVOICE)
 

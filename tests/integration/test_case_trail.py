@@ -31,7 +31,7 @@ from argus.cases.store import (
 from argus.documents.store import MemoryDocumentStore
 from argus.invoices_page.trail import FILE_COLUMNS
 from standins.entra.app import FakeEntra
-from tests.integration.approval_helpers import HELPER_APPROVER, decide, prepare_for_approval
+from tests.integration.approval_helpers import HELPER_APPROVER, book, decide, prepare_for_approval
 from tests.integration.test_queue_page import received_email
 
 # Exceptions open only once ARGUS runs live (#72), like in the other page tests.
@@ -101,13 +101,11 @@ def booked_case_from_email(app: Engine, store: MemoryDocumentStore, number: str)
                 assert decide(db, case_id)
                 current = step
                 continue
-            move_case(
-                db,
-                case_id,
-                expected=current,
-                to=step,
-                datev_booking_ref=f"DATEV-{number}" if step is CaseStatus.BOOKED else None,
-            )
+            if step is CaseStatus.BOOKED:
+                assert book(db, case_id, f"DATEV-{number}")  # as the booking job does (#41)
+                current = step
+                continue
+            move_case(db, case_id, expected=current, to=step)
         current = step
     return case_id
 
@@ -212,7 +210,8 @@ def test_each_step_says_who_did_it(
     assert (approved["actor_kind"], approved["actor"]) == ("user", HELPER_APPROVER)
     assert approved["actor_name"] == "Helper Approver"
     booked = next(s for s in steps if s["to_status"] == "booked")
-    assert (booked["actor_kind"], booked["actor"]) == ("system", "intake")
+    # Only the booking job moves a case to booked, once DATEV confirmed it (#41).
+    assert (booked["actor_kind"], booked["actor"]) == ("system", "datev-booking")
     resolved = next(s for s in steps if s["event_type"] == "exception_resolved")
     assert (resolved["actor_kind"], resolved["actor"]) == ("user", BENJAMIN)
     assert resolved["what"] == (

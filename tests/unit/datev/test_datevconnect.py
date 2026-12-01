@@ -57,6 +57,7 @@ def a_booking(**changes: object) -> Booking:
         "net": Decimal("100.00"),
         "vat": Decimal("19.00"),
         "gross": Decimal("119.00"),
+        "voucher_link": "argus-document:sha256:test",
     }
     values.update(changes)
     return Booking.model_validate(values)
@@ -350,6 +351,21 @@ def test_a_closed_period_is_rejected(fake: TestClient, gateway: DatevConnectGate
 
     assert rejected.value.reason is RejectionReason.PERIOD_CLOSED
     assert gateway.submit_booking(a_booking(document_date=date(2026, 10, 1))).reference
+
+
+@pytest.mark.req("BK-03")
+def test_a_vendor_booking_without_a_voucher_link_is_refused_before_sending() -> None:
+    sent: list[httpx.Request] = []
+
+    def datev(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(201, json={"id": "000001", "accounting_records": []})
+
+    with pytest.raises(BookingRejected) as rejected:
+        gateway_answering(datev).submit_booking(a_booking(voucher_link=None))
+
+    assert rejected.value.reason is RejectionReason.NO_VOUCHER_LINK
+    assert sent == []
 
 
 @pytest.mark.req("BK-06")

@@ -50,6 +50,7 @@
     second_approver_same_person: { label: "Same person", one: "Both approvals by one person", many: "Both approvals by one person" },
     approver_query: { label: "Approver question", one: "Approver question", many: "Approver questions", flag: true },
     transfer_to_remove: { label: "Remove in Wise", one: "Transfer to remove in Wise", many: "Transfers to remove in Wise", flag: true },
+    tax_key_unconfirmed: { label: "No tax key?", one: "Blank tax key to confirm", many: "Blank tax keys to confirm" },
   };
 
   function reasonInfo(reason, text) {
@@ -778,6 +779,27 @@
 
   // --- entering the G/L account and tax key (#37) ----------------------------------------
 
+  // "No tax key on purpose" (#41): shown only while the tax key is empty, and needed then.
+  // ARGUS never books a blank tax key a person left empty by accident.
+  function noTaxKeyTick(id, taxKey) {
+    const box = el("input");
+    box.id = id;
+    box.type = "checkbox";
+    const label = el("label", "No tax key on purpose: this invoice has no input VAT to reclaim");
+    label.htmlFor = id;
+    const row = el("p", null, "field tick");
+    row.append(box, label);
+    const show = () => {
+      const empty = taxKey.value.trim() === "";
+      row.hidden = !empty;
+      box.required = empty;
+      if (!empty) box.checked = false;
+    };
+    taxKey.addEventListener("input", show);
+    show();
+    return { row, box };
+  }
+
   // ARGUS had no booking history to propose from, or the latest postings disagree. The person
   // enters the account and tax key the invoice is booked to; the case then carries on.
   function accountEntry(x) {
@@ -805,6 +827,9 @@
       form.append(row);
       inputs[name] = input;
     }
+    // A blank tax key is booked only when it is meant (#41, compliance review of PR 190).
+    const noTaxKey = noTaxKeyTick("account-no-tax-key", inputs.tax_key);
+    form.append(noTaxKey.row);
     const reason = el("textarea");
     reason.id = "account-reason";
     reason.required = true;
@@ -830,6 +855,7 @@
           gl_account: inputs.gl_account.value,
           tax_key: inputs.tax_key.value,
           reason: reason.value,
+          no_tax_key: noTaxKey.box.checked,
         })).json();
         const back = el("a", "Back to all open exceptions");
         back.href = "/queue";

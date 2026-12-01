@@ -30,7 +30,7 @@ from argus.cases.store import (
     resolve_exception,
     unit_of_work,
 )
-from tests.integration.approval_helpers import decide, prepare_for_approval
+from tests.integration.approval_helpers import book, decide, prepare_for_approval
 from tests.integration.conftest import migrate
 
 pytestmark = pytest.mark.req("EX-01", "NF-01")
@@ -83,6 +83,9 @@ def walk(app: Engine, case_id: int, *statuses: CaseStatus) -> None:
                 assert decide(db, case_id)
                 continue
             ref = f"DATEV-ENDINGS-{case_id}" if to is S.BOOKED else None
+            if case.status is S.APPROVED and to is S.BOOKED:
+                book(db, case_id, ref)  # as the booking job does (#41)
+                continue
             move_case(db, case_id, expected=case.status, to=to, datev_booking_ref=ref)
 
 

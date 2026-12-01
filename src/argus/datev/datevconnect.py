@@ -150,6 +150,12 @@ class DatevConnectGateway:
         # DATEV may accept a booking on an account without master data and so open
         # the account by booking on it. VM-01 forbids that, so check first.
         is_vendor = booking.account >= FIRST_VENDOR_ACCOUNT
+        if is_vendor and not (booking.voucher_link or "").strip():
+            # BK-03 and GoBD: a supplier invoice is never booked without its voucher (#41).
+            log.info("DATEV booking for case %s refused: no voucher link", booking.case_id)
+            raise BookingRejected(
+                RejectionReason.NO_VOUCHER_LINK, "a vendor booking needs its voucher link"
+            )
         lookup = self.get_vendor if is_vendor else self.get_customer
         if lookup(booking.account) is None:
             kind = "vendor" if is_vendor else "customer"
