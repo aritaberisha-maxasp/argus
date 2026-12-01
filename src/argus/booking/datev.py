@@ -52,6 +52,10 @@ sees it on the queue page and in the daily digest (BK-06, EX-03):
 **Not yet.** Invoices in another currency wait in Approved until #44 converts them to EUR, and
 credit notes until #45 books them. Nothing is sent for them, and nothing fails.
 
+**One pass at a time.** An open attempt from a pass that is still waiting for DATEV looks the
+same as one left by a crash. Only the sweep calls ``book_approved``, and the sweep lock lets one
+sweep run at a time; do not call it from anywhere else (code review of PR 226).
+
 DATEV is only called in live mode (#72): the pass checks the mode right before each booking.
 Logs name case and attempt IDs only (NF-03).
 """
@@ -93,6 +97,11 @@ BOOKING_ACTOR = Actor.system("datev-booking")
 # What a voucher link names: the stored original in ARGUS's locked document store, by its
 # SHA-256 (ADR 0002: DATEV points to the one original ARGUS keeps). #42 makes the link open it.
 VOUCHER_PREFIX = "argus-document:sha256:"
+# Rejecting in the exception queue closes the case for good (code review of PR 226).
+REJECT_ONLY = (
+    "Reject the invoice only if it must never be paid: that closes it for good, unbooked and "
+    "unpaid."
+)
 # The DATEV booking text holds at most 60 characters.
 DESCRIPTION_MAX = 60
 
@@ -199,8 +208,8 @@ def prepare(connection: Connection, case_id: int) -> Prepared | Problem:
     if proposal is None:
         return _booking_error(
             "ARGUS cannot book this invoice: it has no G/L account and tax key proposal for its "
-            "vendor account. Nothing was sent to DATEV. Reject the invoice, so it can be sent "
-            "for approval again with an account.",
+            "vendor account. Nothing was sent to DATEV. ARGUS cannot yet send it back for "
+            "approval from here, so ask Arita. " + REJECT_ONLY,
             "no_account_proposal",
         )
     decision = connection.execute(
@@ -213,8 +222,8 @@ def prepare(connection: Connection, case_id: int) -> Prepared | Problem:
     if decision is None or decision.proposal_id != proposal.id:
         return _booking_error(
             "ARGUS cannot book this invoice: its G/L account and tax key are not the ones the "
-            "approver saw. Nothing was sent to DATEV. Reject the invoice, so it can be sent for "
-            "approval again with the right account.",
+            "approver saw. Nothing was sent to DATEV. ARGUS cannot yet send it back for approval "
+            "from here, so ask Arita. " + REJECT_ONLY,
             "account_not_approved",
             proposal_id=proposal.id,
         )
@@ -230,8 +239,8 @@ def prepare(connection: Connection, case_id: int) -> Prepared | Problem:
             f"{proposal.gl_account} with no tax key, but did not confirm that this invoice has "
             "none. ARGUS does not book an empty tax key by default. If the invoice really has no "
             'tax key (no input VAT is reclaimed then), pick "No tax key is right, carry on" and '
-            "ARGUS books it. If it needs a tax key, reject the invoice: the account cannot change "
-            "after approval. Nothing was sent to DATEV.",
+            "ARGUS books it. If it needs a tax key, ask Arita: the account cannot change after "
+            "approval yet. Nothing was sent to DATEV. " + REJECT_ONLY,
             {"proposal_id": proposal.id, "gl_account": proposal.gl_account},
         )
     link = voucher_link(connection, case_id)
@@ -505,7 +514,7 @@ def _held_by_datev(
             f"{booking.account}, but with another amount than {_eur(to_cents(booking.gross))}. "
             "ARGUS sent nothing. Check in DATEV what was booked. If it is this invoice, correct "
             "the amount there and pick “Fixed in DATEV, carry on”: ARGUS looks again and takes "
-            "it as booked once the amount matches. Otherwise reject the invoice.",
+            "it as booked once the amount matches. " + REJECT_ONLY,
             case_id=case_id,
             facts={"problem": "found_other_amount_before_sending"},
         )
@@ -676,7 +685,8 @@ def _look_up(engine: Engine, datev: DatevGateway, attempt: int, result: BookingP
                 f"invoice number {sent.document_number} on vendor account "
                 f"{sent.vendor_account}, but with another amount than {_eur(sent.gross_minor)}. "
                 "Check in DATEV what was booked and correct it there. Then pick “Fixed in "
-                "DATEV, carry on” and ARGUS books it again, or reject the invoice.",
+                "DATEV, carry on”: ARGUS looks again and takes it as booked once the amount "
+                "matches, so it is never booked twice. " + REJECT_ONLY,
                 case_id=sent.case_id,
                 facts={"problem": "found_other_amount", "booking_id": attempt},
             )
@@ -734,8 +744,8 @@ _REFUSAL_TEXT: dict[RejectionReason, str] = {
     RejectionReason.PERIOD_CLOSED: (
         "DATEV refused the booking: the period of the invoice date {day} is closed. Book it by "
         "hand in the right period, or have the period opened in DATEV. Then pick “Fixed in "
-        "DATEV, carry on”, or reject the invoice. ARGUS looks in DATEV before it sends again: "
-        "an invoice booked by hand is taken as booked and not sent twice."
+        "DATEV, carry on”. ARGUS looks in DATEV before it sends again: an invoice booked by "
+        "hand is taken as booked and not sent twice."
     ),
     RejectionReason.UNKNOWN_ACCOUNT: (
         "DATEV refused the booking: it does not know vendor account {account} or G/L account "
@@ -744,9 +754,9 @@ _REFUSAL_TEXT: dict[RejectionReason, str] = {
     ),
     RejectionReason.DUPLICATE_DOCUMENT_NUMBER: (
         "DATEV refused the booking: it already holds invoice number {number} on vendor account "
-        "{account}. Check in DATEV whether this invoice is booked already. If it is, reject it "
-        "here; if the other booking is wrong, fix it in DATEV and pick “Fixed in DATEV, carry "
-        "on”."
+        "{account}. Check in DATEV whether this invoice is booked already. If it is and the "
+        "amount is right, pick “Fixed in DATEV, carry on” and ARGUS links that booking. If the "
+        "amount is wrong, correct it in DATEV first, then pick the same."
     ),
     RejectionReason.NO_VOUCHER_LINK: (
         "ARGUS refused to send the booking: it has no voucher link to the stored invoice, and a "
@@ -754,8 +764,7 @@ _REFUSAL_TEXT: dict[RejectionReason, str] = {
     ),
     RejectionReason.INVALID: (
         "DATEV refused the booking as invalid: {message}. Check the invoice and the accounts in "
-        "DATEV, then pick “Fixed in DATEV, carry on” and ARGUS books it again, or "
-        "reject the invoice."
+        "DATEV, then pick “Fixed in DATEV, carry on” and ARGUS books it again."
     ),
 }
 

@@ -902,6 +902,66 @@ def test_held_by_datev_with_another_amount_goes_to_a_person_and_nothing_is_sent(
 
 
 @pytest.mark.req("IN-10")
+def test_an_invoice_in_datev_before_argus_sends_is_linked_not_booked_again(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    """Code review of PR 226, path 1, against the fake DATEV itself: the invoice was booked in
+    DATEV before ARGUS sent it (for example during shadow mode). It ends in Booked with exactly
+    one booking in DATEV, and no refusal on the way."""
+    case_id = approved_case(app, vendor, store)
+    datev.submit_booking(
+        Booking(
+            case_id="by-hand",
+            account=int(vendor),
+            contra_account=4930,
+            tax_key="9",
+            document_date=date(2026, 11, 2),
+            document_number=number_of(app, case_id),
+            net=Decimal("100.00"),
+            vat=Decimal("19.00"),
+            gross=Decimal("119.00"),
+            voucher_link="argus-document:sha256:by-hand",
+        )
+    )
+
+    done = book_approved(app, datev, cases=[case_id], live=always_live, today=december)
+
+    assert (done.booked, done.found_before_sending, done.refused) == (1, 1, 0)
+    assert len(bookings(fake)) == 1
+    assert get_case(app.connect(), case_id).status is CaseStatus.BOOKED
+    assert [a.outcome for a in attempts(app, case_id)] == ["booked"]
+
+
+@pytest.mark.req("IN-10", "EX-01")
+def test_a_corrected_amount_after_a_lost_answer_is_linked_not_booked_again(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    """Code review of PR 226, path 2: the answer got lost and DATEV holds the number with
+    another amount. Benjamin corrects the amount in DATEV and carries on: ARGUS looks first and
+    links the booking, it sends nothing."""
+    case_id = approved_case(app, vendor, store)
+    gateway = BookedByHand(datev)
+    number = number_of(app, case_id)
+    with unit_of_work(app, BOOKING_ACTOR) as db:
+        _open_attempt(db, case_id)
+    gateway.book_by_hand(vendor, number, "11.90", date(2026, 11, 2))
+    assert book_approved(app, gateway, cases=[case_id], live=always_live, today=december).unclear
+    found = open_exception_of(app, case_id)
+    assert "never booked twice" in found.detail
+
+    gateway.by_hand = []
+    gateway.book_by_hand(vendor, number, "119.00", date(2026, 11, 2))
+    with unit_of_work(app, BENJAMIN) as db:
+        resolve_exception(db, found.id, Outcome.FIXED_IN_DATEV, resolution="Amount corrected")
+    done = book_approved(app, gateway, cases=[case_id], live=always_live, today=december)
+
+    assert (done.booked, done.found_before_sending, gateway.sent) == (1, 1, 0)
+    assert bookings(fake) == []
+    assert get_case(app.connect(), case_id).status is CaseStatus.BOOKED
+    assert [a.outcome for a in attempts(app, case_id)] == ["unclear", "booked"]
+
+
+@pytest.mark.req("IN-10")
 def test_when_datev_cannot_be_asked_first_nothing_is_sent(
     app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
 ) -> None:
