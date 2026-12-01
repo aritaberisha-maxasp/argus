@@ -310,6 +310,8 @@ h2 { margin: 0; font-size: 30px; font-weight: 500; letter-spacing: -0.02em; line
 .block { display: flex; flex-direction: column; gap: 14px; scroll-margin-top: 24px; }
 .block h3 { margin: 0; font-size: 12px; font-weight: 500; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
 .block p { margin: 0; color: var(--text-2); }
+/* Error text inside a block keeps the warning colour (#197). */
+.block .problem { color: var(--flag); }
 
 .pairs {
   display: grid;
