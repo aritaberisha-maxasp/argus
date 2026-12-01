@@ -41,6 +41,7 @@ from argus.cases.store import (
     unit_of_work,
     verify_chain,
 )
+from argus.payments.choices import PaymentChoice, make_choice
 from tests.integration.approval_helpers import decide, prepare_for_approval
 from tests.integration.conftest import head, migrate
 
@@ -719,12 +720,17 @@ def test_direct_debit_and_held_invoices_never_go_into_a_payment_run(
     app: Engine, field: str
 ) -> None:
     case_id = booked_invoice(app)
+    if field == "payment_hold":
+        # A hold only changes with a person's choice and reason (PY-10, migration 0027).
+        with unit_of_work(app, BENJAMIN) as db:
+            make_choice(db, case_id, PaymentChoice.HOLD, "Held back for the test")
 
     with (
         pytest.raises(CaseRuleBroken, match="cannot go into a payment run"),
         unit_of_work(app, Actor.system("payment-run")) as db,
     ):
-        change_case(db, case_id, **{field: True})
+        if field == "direct_debit":
+            change_case(db, case_id, direct_debit=True)
         move_case(db, case_id, expected=S.BOOKED, to=S.IN_PAYMENT_RUN)
 
 

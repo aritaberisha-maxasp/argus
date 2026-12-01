@@ -49,6 +49,7 @@
     second_approver_missing: { label: "No second approver", one: "No second approver", many: "No second approver" },
     second_approver_same_person: { label: "Same person", one: "Both approvals by one person", many: "Both approvals by one person" },
     approver_query: { label: "Approver question", one: "Approver question", many: "Approver questions", flag: true },
+    transfer_to_remove: { label: "Remove in Wise", one: "Transfer to remove in Wise", many: "Transfers to remove in Wise", flag: true },
   };
 
   function reasonInfo(reason, text) {

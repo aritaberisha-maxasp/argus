@@ -59,6 +59,7 @@ REASON_TEXT: dict[ExceptionReason, str] = {
         "The second approver also gave the first approval, as approver of the vendor"
     ),
     ExceptionReason.APPROVER_QUERY: "The approver sent the invoice back with a question",
+    ExceptionReason.TRANSFER_TO_REMOVE: "Remove this transfer in Wise before releasing the batch",
 }
 
 

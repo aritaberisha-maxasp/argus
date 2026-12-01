@@ -76,6 +76,10 @@ class ExceptionReason(StrEnum):
     # person lets the case carry on, he may give the second approval too, marked "same person"
     # (Arita on #39, 23 Nov).
     SECOND_APPROVER_SAME_PERSON = "second_approver_same_person"
+    # A hold or a direct debit flag reached an invoice after its payment run was handed to Wise.
+    # ARGUS cannot pull the transfer back (NF-04): Benjamin removes it in Wise, then ends this
+    # as put back in the pool (#47).
+    TRANSFER_TO_REMOVE = "transfer_to_remove"
 
 
 class Outcome(StrEnum):

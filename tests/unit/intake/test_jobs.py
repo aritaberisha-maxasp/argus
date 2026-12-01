@@ -330,7 +330,7 @@ def test_a_sweep_with_a_failed_email_is_a_failed_run(
     )
 
     class Run:
-        engine = graph = archive = sorting = statements = None
+        engine = graph = archive = sorting = statements = payments = None
 
     assert jobs.run_sweep(Run()) is ok  # type: ignore[arg-type]
 

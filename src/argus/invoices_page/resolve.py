@@ -85,6 +85,9 @@ class Choice:
     label: str  # what the person picks
     explain: str  # what happens then
     closes: ClosedReason | None = None  # the case closes for this reason, or carries on
+    # Where the case goes instead of back to where it was, for an exit the database lists for
+    # the reason (exception_exit), such as back to the pool.
+    case_to: CaseStatus | None = None
 
 
 CARRY_ON = Choice(
@@ -119,6 +122,13 @@ FIXED_IN_DATEV = Choice(
     "Fixed in DATEV, carry on",
     "The problem is fixed in DATEV. The case goes back to where it was and carries on.",
 )
+REMOVED_IN_WISE = Choice(
+    Outcome.PUT_BACK_IN_POOL,
+    "Removed in Wise, back to the pool",
+    "You removed the transfer for this invoice in Wise before releasing the batch. The invoice"
+    " goes back to the payment pool, still held back if it was held.",
+    case_to=CaseStatus.BOOKED,
+)
 
 SAME_PERSON_CARRY_ON = Choice(
     Outcome.ACCEPTED_WITH_COMMENT,
@@ -143,11 +153,13 @@ _CARRY_ON: dict[ExceptionReason, tuple[Choice, ...]] = {
     # Answered on the queue page, which sends the invoice back to the approver (#192).
     ExceptionReason.APPROVER_QUERY: (),
     ExceptionReason.PAYMENT_FAILED: (),  # depends on the payment run
+    # Only once Benjamin removed the transfer in Wise (#47; Arita, 28 Oct).
+    ExceptionReason.TRANSFER_TO_REMOVE: (REMOVED_IN_WISE,),
     ExceptionReason.CUSTOMER_QUERY: (ANSWERED,),
     ExceptionReason.BOOKING_ERROR: (FIXED_IN_DATEV,),
 }
 # Reasons that never close the case from here.
-_NEVER_CLOSE = frozenset({ExceptionReason.PAYMENT_FAILED})
+_NEVER_CLOSE = frozenset({ExceptionReason.PAYMENT_FAILED, ExceptionReason.TRANSFER_TO_REMOVE})
 
 # A sentence for the page when the exception cannot end here, or only partly.
 NOTES: dict[ExceptionReason, str] = {
@@ -379,7 +391,9 @@ def resolve_from_page(
             closed_reason=choice.closes,
         )
     else:
-        resolve_exception(connection, exception_id, outcome, resolution=cleaned)
+        resolve_exception(
+            connection, exception_id, outcome, resolution=cleaned, case_to=choice.case_to
+        )
 
     case = get_case(connection, found.case_id)
     return Resolved(found.case_id, outcome, case.status, found.others_open)

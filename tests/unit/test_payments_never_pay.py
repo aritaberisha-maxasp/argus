@@ -1,8 +1,8 @@
 """Nothing in the payment run code may pay or call Wise yet (#46, NF-04).
 
-The pool and the run calendar only read. This test reads the source of every module in
-``argus.payments`` and fails when one imports the Wise client or an HTTP library, so a later
-change that adds a call to Wise has to change this test on purpose.
+The pool and the run calendar only read, and the run (#47) only prepares. This test reads the
+source of every module in ``argus.payments`` and fails when one imports the Wise client or an
+HTTP library, so a later change that adds a call to Wise has to change this test on purpose.
 """
 
 import ast
@@ -29,7 +29,13 @@ def imported_names(path: Path) -> set[str]:
 @pytest.mark.req("NF-04")
 def test_no_payment_module_reaches_wise() -> None:
     modules = sorted(PACKAGE.glob("*.py"))
-    assert {p.name for p in modules} >= {"pool.py", "run_calendar.py"}
+    assert {p.name for p in modules} >= {
+        "pool.py",
+        "run_calendar.py",
+        "run.py",
+        "choices.py",
+        "notices.py",
+    }
     for path in modules:
         reaching = {
             name

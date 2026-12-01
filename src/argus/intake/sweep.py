@@ -10,8 +10,10 @@ recording its route. After the pass over the Inbox it files every routed email i
 folder (#26, :mod:`argus.intake.filing`). When :class:`Sorting` has DATEV, it then matches each
 new case to its vendor account (#35, :mod:`argus.intake.vendors`) and proposes the G/L account
 and tax key from the vendor's booking history (#37, :mod:`argus.intake.accounts`). When
-:class:`Sorting` has approvals, it last sends every fully checked invoice to its approver
-(#191, :mod:`argus.intake.approvals`), with a Graph client of its own.
+:class:`Sorting` has approvals, it then sends every fully checked invoice to its approver
+(#191, :mod:`argus.intake.approvals`), with a Graph client of its own. Last, on a hand over day
+of the run calendar, it builds the payment run and sends Benjamin any queued notice to remove a
+transfer in Wise (#47, :mod:`argus.payments.daily`).
 
 Shadow mode (#72, :mod:`argus.intake.mode`), the default: the sweep still stores every email
 and sorts it, but records the result only as a proposal (:mod:`argus.intake.shadow`). It does
@@ -92,6 +94,7 @@ from argus.intake.statements import (
     imported_from,
 )
 from argus.intake.vendors import VendorPass, match_vendors
+from argus.payments.daily import PaymentPass, Payments, run_payments
 from argus.sorting import EmailToSort, LanguageModel, Route, SortingConfig, SortingDecision
 from argus.sorting.gates import gate_labels
 from argus.sorting.router import sort_email
@@ -191,6 +194,8 @@ class SweepResult:
     accounts: ProposalPass | None = None
     # Cases sent for approval and approval emails sent, and the rest of that pass (#191).
     approvals: ApprovalPass | None = None
+    # The payment run built today, if any, and the stop notices sent (#47).
+    payments: PaymentPass | None = None
 
 
 @contextmanager
@@ -451,10 +456,12 @@ def sweep(
     archive: EmailArchive,
     sorting: Sorting | None = None,
     statements: Statements | None = None,
+    payments: Payments | None = None,
 ) -> SweepResult:
     """One pass over the Inbox. An email that fails is logged and retried by the next sweep;
     the others carry on. Without ``sorting`` the sweep stops at the step stored. Without
-    ``statements`` no email goes to the statement import."""
+    ``statements`` no email goes to the statement import. With ``payments`` it last builds the
+    payment run on its hand over day and sends the stop notices (#47)."""
     with sweep_lock(engine) as got:
         if not got:
             log.info("Mailbox sweep skipped, another sweep is running")
@@ -509,11 +516,16 @@ def sweep(
             seen = observe_person(engine, graph, sorting.person_folders, in_inbox)
             result.sorted_by_person = seen.sorted_by_person + seen.mapped_later
             result.failed += seen.failed
+        if payments is not None:
+            # Both modes: in shadow mode no case is booked, so the run is empty, and a stop
+            # notice is recorded as not sent.
+            result.payments = run_payments(engine, payments)
+            result.failed += result.payments.failed
         log.info(
             "Mailbox sweep: %d in Inbox, %d new, %d stored, %d classified, %d routed, %d filed,"
             " %d proposed, %d sorted by a person, %d statement files, %d matched to a vendor,"
             " %d with an account proposed, %d sent for approval, %d approval emails sent,"
-            " %d failed",
+            " %d taken into a payment run, %d stop notices sent, %d failed",
             result.listed,
             result.new,
             result.stored,
@@ -527,6 +539,8 @@ def sweep(
             result.accounts.proposed if result.accounts else 0,
             result.approvals.requested if result.approvals else 0,
             result.approvals.sent if result.approvals else 0,
+            len(result.payments.built.taken) if result.payments and result.payments.built else 0,
+            result.payments.notices.sent if result.payments else 0,
             result.failed,
         )
         return result
