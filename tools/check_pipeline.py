@@ -21,6 +21,9 @@ and fails when one of the promises in the issue no longer holds:
   Complete mode deployment, Key Vault secrets or Wise (#65, NF-04).
 - The stand ins get their new image only with the new app version, never before the
   migrations (#124).
+- The workflow Recheck ready PRs only reads code and changes labels and comments: it runs on
+  main or by hand, never on a PR, the job that reads PR files has a read only token, and
+  neither the workflow nor its script pushes, merges, approves or changes a PR (#215).
 - The Demo workflow runs by hand on main only, refuses unless the running app is in demo mode,
   resets only through ``python -m argus.demo reset``, which checks every target is demo data,
   drops a chosen test email only through the seed job, and never deploys or pushes anything
@@ -38,6 +41,8 @@ import yaml
 DEPLOY = Path(".github/workflows/deploy.yml")
 PREVIEW = Path(".github/workflows/infra-preview.yml")
 DEMO = Path(".github/workflows/demo.yml")
+RECHECK = Path(".github/workflows/recheck-ready-prs.yml")
+RECHECK_SCRIPT = Path("tools/recheck_ready_prs.py")
 SCRIPTS = (Path("tools/azure"), Path("tools/deploy.py"))
 LOGIN_ACTION = "azure/login@"
 LOGIN_INPUTS = frozenset({"client-id", "tenant-id", "subscription-id"})
@@ -306,6 +311,55 @@ def demo_problems(workflow: dict[str, Any], text: str) -> list[str]:
     return problems
 
 
+# The tokens each job of the recheck may hold (#215). The check job runs Alembic on PR files.
+RECHECK_PERMISSIONS = {
+    "check": {"contents": "read", "issues": "read", "pull-requests": "read"},
+    "apply": {"contents": "read", "issues": "write", "pull-requests": "write"},
+}
+# The recheck may change labels and comments, never code, a merge or a review.
+FORBIDDEN_IN_RECHECK = {
+    "a push": re.compile(r"\bgit\b[^\n]*\bpush\b|[\"']push[\"']"),
+    "a merge or auto merge": re.compile(r"/merge\b|auto_?merge|merge_method", re.IGNORECASE),
+    "a review or approval": re.compile(r"/reviews\b|APPROVE"),
+    "a change to a PR": re.compile(r"[\"'](PUT|PATCH)[\"']|-X\s*(PUT|PATCH)"),
+}
+
+
+def recheck_problems(workflow: dict[str, Any], text: str, script: str) -> list[str]:
+    problems = []
+    triggers = workflow.get("on", {})
+    push = triggers.get("push") if isinstance(triggers, dict) else None
+    if (
+        not isinstance(triggers, dict)
+        or set(triggers) != {"push", "workflow_dispatch"}
+        or not isinstance(push, dict)
+        or push.get("branches") != ["main"]
+        or set(push) != {"branches"}
+    ):
+        problems.append("recheck-ready-prs.yml may only run on a push to main or by hand")
+    if workflow.get("permissions") != {}:
+        problems.append("recheck-ready-prs.yml must give no permissions by default")
+    jobs = workflow.get("jobs", {})
+    if set(jobs) != set(RECHECK_PERMISSIONS):
+        problems.append("recheck-ready-prs.yml must have exactly the jobs check and apply")
+    for name, wanted in RECHECK_PERMISSIONS.items():
+        job = jobs.get(name, {})
+        if job.get("permissions") != wanted:
+            problems.append(f"recheck-ready-prs.yml job {name} may only hold {wanted}")
+        for step in steps(job):
+            ref = (step.get("with") or {}).get("ref")
+            if "checkout" in str(step.get("uses", "")) and ref != "main":
+                problems.append(f"recheck-ready-prs.yml job {name} may only check out main")
+    for step in steps(jobs.get("apply", {})):
+        if "recheck_ready_prs.py check" in str(step.get("run", "")):
+            problems.append("recheck-ready-prs.yml job apply may not read PR files")
+    for where, body in (("recheck-ready-prs.yml", code_only(text)), (str(RECHECK_SCRIPT), script)):
+        for what, pattern in FORBIDDEN_IN_RECHECK.items():
+            if pattern.search(body):
+                problems.append(f"{where} must not make {what}")
+    return problems
+
+
 def forbidden_problems(name: str, text: str) -> list[str]:
     return [
         f"{name} mentions {what}"
@@ -347,6 +401,8 @@ def check(root: Path) -> list[str]:
     problems += forbidden_problems("deploy.yml", runs(deploy))
     problems += forbidden_problems("infra-preview.yml", runs(preview))
     problems += forbidden_problems("demo.yml", runs(demo))
+    script = python_code((root / RECHECK_SCRIPT).read_text("utf-8"))
+    problems += recheck_problems(load(root / RECHECK), runs(load(root / RECHECK)), script)
     for entry in SCRIPTS:
         folder = root / entry
         files = sorted(p for p in folder.rglob("*") if p.is_file()) if folder.is_dir() else [folder]
@@ -363,7 +419,7 @@ def main(argv: list[str]) -> int:
     for problem in problems:
         print(f"::error::{problem}")
     if not problems:
-        print("The deploy, preview and demo workflows keep the rules of #81 and #124.")
+        print("The deploy, preview, demo and recheck workflows keep the rules of #81, #124, #215.")
     return 1 if problems else 0
 
 

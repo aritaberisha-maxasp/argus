@@ -4,8 +4,10 @@
 // The approval request email links to /approvals/<case ID>. After Microsoft sign in the
 // approver sees the invoices that wait for them on the left and the chosen one on the right:
 // the invoice image, the key data and the G/L account and tax key ARGUS proposes, with where
-// that came from. They approve, or reject with a comment. Before that they may change the
-// account or tax key, with a reason. Finance and admin see every waiting invoice, read only.
+// that came from. They approve, or reject with a comment, or send the invoice back with a
+// question (#192). Benjamin answers it in the exception queue and the invoice comes back with
+// the answer shown above it. Before deciding they may change the account or tax key, with a
+// reason. Finance and admin see every waiting invoice, read only.
 //
 // ARGUS and its database check every step again: only the person asked may decide, once.
 // A second click, a second tab or an old link shows what was decided, by whom and when.
@@ -212,7 +214,7 @@
     const who = row.may_decide
       ? (row.recipient_role === "deputy" ? "Waits for you, as deputy of " + row.on_behalf_of_name : "Waits for you")
       : "Waits for " + row.recipient_name + (row.recipient_role === "deputy" ? ", deputy of " + row.on_behalf_of_name : "");
-    button.append(el("span", who, "row-sender"));
+    button.append(el("span", (row.step === "second" ? "Second approval. " : "") + who, "row-sender"));
     button.addEventListener("click", () => select(row.case_id));
     return button;
   }
@@ -248,6 +250,11 @@
       fact("VAT", money(v.vat_cents, v.currency), true),
       fact("Gross", money(v.gross_cents, v.currency), true),
     );
+    // Another currency is compared with EUR 5,000 at the Wise rate of the first approval (#39).
+    if (v.amount && v.amount.from_wise) {
+      facts.append(fact("Gross in EUR", money(v.amount.eur_cents, "EUR") + " at the Wise rate " +
+        v.amount.rate + " of " + berlinTime(v.amount.rate_time), true));
+    }
     return facts;
   }
 
@@ -256,7 +263,12 @@
     block.append(el("h3", "G/L account and tax key"));
     const p = v.proposal;
     if (!p) {
-      block.append(el("p", "ARGUS has no account proposal for this invoice, so it cannot be approved yet.", "problem"));
+      // For example after the vendor changed while a question was open (#192): the person
+      // asked enters the account and tax key, then approves.
+      block.append(el("p", v.may_decide
+        ? "ARGUS has no account proposal for this vendor. Enter the G/L account and tax key, then approve."
+        : "ARGUS has no account proposal for this invoice, so it cannot be approved yet.", "problem"));
+      if (v.may_decide) block.append(changeForm(v));
       return block;
     }
     const facts = el("dl", null, "facts");
@@ -291,18 +303,18 @@
 
   function changeForm(v) {
     const wrap = el("div", null, "change");
-    const open = el("button", "Change account", "button");
+    const open = el("button", v.proposal ? "Change account" : "Enter account", "button");
     open.type = "button";
     const form = el("form", null, "correction");
     form.hidden = true;
     const gl = el("input");
     gl.inputMode = "numeric";
     gl.autocomplete = "off";
-    gl.value = v.proposal.gl_account;
+    gl.value = v.proposal ? v.proposal.gl_account : "";
     const key = el("input");
     key.inputMode = "numeric";
     key.autocomplete = "off";
-    key.value = v.proposal.tax_key;
+    key.value = v.proposal ? v.proposal.tax_key : "";
     const reason = el("textarea", null, "reason");
     reason.maxLength = 500;
     reason.placeholder = "Why is this account right? For example: software licence, not office supplies";
@@ -383,13 +395,42 @@
     return block;
   }
 
+  // Spaces of any kind, tabs and line breaks at either end do not count, as on the server.
+  function trimmed(text) {
+    return String(text || "").replace(/^[\s\u180e\u200b\ufeff]+|[\s\u180e\u200b\ufeff]+$/g, "");
+  }
+
+  // Questions the approver sent back and the answers from the exception queue (#192).
+  function queriesBlock(v) {
+    const block = el("section", null, "block queries");
+    block.append(el("h3", v.queries.length === 1 ? "Question and answer" : "Questions and answers"));
+    for (const q of v.queries) {
+      const who = q.asked_by_name + (q.asked_as === "deputy" ? ", as deputy of " + q.on_behalf_of_name : "");
+      block.append(el("p", "Question from " + who + " on " + berlinTime(q.asked_at) + ":", "sub"));
+      block.append(el("blockquote", q.question, "comment"));
+      if (q.outcome === "answered") {
+        block.append(el("p", "Answer from " + q.answered_by_name + (q.same_person ? " (the same person who asked)" : "") +
+          " on " + berlinTime(q.answered_at) + ":", "sub"));
+        block.append(el("blockquote", q.answer, "comment answer"));
+      } else if (q.outcome === "rejected") {
+        block.append(el("p", "Rejected by " + q.answered_by_name + " on " + berlinTime(q.answered_at) + " instead of answering:", "sub"));
+        block.append(el("blockquote", q.answer, "comment"));
+      } else {
+        block.append(el("p", "Waiting for an answer from Benjamin.", "note"));
+      }
+    }
+    return block;
+  }
+
   function decidedBlock(v) {
     const d = v.decision;
     const block = el("section", null, "block decided " + d.decision);
     block.append(el("h3", "Decision"));
     const verb = d.decision === "approved" ? "Approved" : "Rejected";
     const as = d.decided_as === "deputy" ? ", as deputy of " + d.on_behalf_of_name : "";
-    block.append(el("p", verb + " by " + d.decided_by_name + as + " on " + berlinTime(d.decided_at) + ".", "sentence"));
+    const step = v.request.step === "second" ? " (second approval)" : (v.next_step ? " (first approval)" : "");
+    block.append(el("p", verb + step + " by " + d.decided_by_name + as + " on " + berlinTime(d.decided_at) + ".", "sentence"));
+    if (d.same_person) block.append(el("p", "Same person: this second approval comes from the person who gave the first one.", "note"));
     if (d.comment) {
       const quote = el("blockquote", d.comment, "comment");
       block.append(quote);
@@ -402,31 +443,45 @@
     block.append(el("h3", "Your decision"));
     const comment = el("textarea", null, "reason");
     comment.maxLength = 500;
-    comment.placeholder = "Comment (required to reject, optional to approve)";
+    comment.placeholder = "Comment (required to reject or to ask a question, optional to approve)";
     const result = el("p", "", "problem");
     result.setAttribute("role", "status");
     const approve = el("button", "Approve", "button primary");
     approve.type = "button";
     const reject = el("button", "Reject", "button");
     reject.type = "button";
+    const ask = el("button", "Send back with a question", "button");
+    ask.type = "button";
     if (!v.proposal) approve.disabled = true;
     const actions = el("div", null, "actions");
-    actions.append(approve, reject);
+    actions.append(approve, reject, ask);
     async function send(choice) {
-      if (choice === "reject" && comment.value.trim().length < 3) {
-        result.textContent = "Say briefly why you reject the invoice (at least 3 characters).";
+      if (choice !== "approve" && trimmed(comment.value).length < 3) {
+        result.textContent = choice === "reject"
+          ? "Say briefly why you reject the invoice (at least 3 characters)."
+          : "Write your question in the comment box (at least 3 characters).";
         comment.focus();
         return;
       }
       approve.disabled = true;
       reject.disabled = true;
+      ask.disabled = true;
       result.textContent = "";
       try {
-        state.view = await call("/approval-requests/" + v.case_id + "/decision", {
-          request_id: v.request.request_id, choice, comment: comment.value || null,
-          proposal_id: v.proposal ? v.proposal.proposal_id : null,
-        });
-        state.done = choice === "approve" ? "Thank you. The invoice is approved." : "The invoice is rejected and closed.";
+        if (choice === "question") {
+          state.view = await call("/approval-requests/" + v.case_id + "/question", {
+            request_id: v.request.request_id, question: comment.value,
+          });
+        } else {
+          state.view = await call("/approval-requests/" + v.case_id + "/decision", {
+            request_id: v.request.request_id, choice, comment: comment.value || null,
+            proposal_id: v.proposal ? v.proposal.proposal_id : null,
+          });
+        }
+        state.done = choice === "approve"
+          ? (state.view.next_step ? "Thank you. Your approval is recorded. " + state.view.next_step : "Thank you. The invoice is approved.")
+          : choice === "reject" ? "The invoice is rejected and closed."
+            : "Your question is sent to Benjamin. You get a new approval email once he has answered it.";
         await refreshList();
         drawDetail();
       } catch (e) {
@@ -434,10 +489,12 @@
         result.textContent = e.message;
         approve.disabled = !v.proposal;
         reject.disabled = false;
+        ask.disabled = false;
       }
     }
     approve.addEventListener("click", () => send("approve"));
     reject.addEventListener("click", () => send("reject"));
+    ask.addEventListener("click", () => send("question"));
     block.append(field("Comment", comment), result, actions);
     return block;
   }
@@ -452,23 +509,36 @@
     }
     const head = el("div", null, "detail-head");
     const title = el("div", null, "detail-title");
-    title.append(el("span", v.decision ? (v.decision.decision === "approved" ? "Approved" : "Rejected") : v.status_text,
-      "pill" + (v.may_decide ? " flag" : "")));
+    const verdict = v.decision && (v.decision.decision === "approved" ? (v.next_step ? "First approval given" : "Approved") : "Rejected");
+    title.append(el("span", verdict || v.status_text, "pill" + (v.may_decide ? " flag" : "")));
     title.append(el("h2", (v.kind === "incoming_credit_note" ? "Credit note " : "Invoice ") +
       (v.document_number || "without number") + " from " + (v.vendor_name || "an unread vendor")));
     const asked = v.request.recipient_role === "deputy"
       ? "Sent to " + v.request.recipient_name + " as deputy of " + v.request.on_behalf_of_name
       : "Sent to " + v.request.recipient_name;
     title.append(el("span", asked + (v.request.sent_at ? " on " + berlinTime(v.request.sent_at) : ""), "sub"));
+    if (v.first_approval) {
+      const f = v.first_approval;
+      const deputy = f.decided_as === "deputy" ? ", as deputy of " + f.on_behalf_of_name : "";
+      title.append(el("span", "First approval by " + f.decided_by_name + deputy + " on " + berlinTime(f.decided_at), "sub"));
+    }
     head.append(title);
     panel.append(head);
     if (state.done) panel.append(el("p", state.done, "done"));
+    if (v.request.step === "second") {
+      panel.append(el("p", v.request.same_person
+        ? "Above EUR 5,000: this is the second approval. The first one came from the same person, so it is marked \"same person\" in the audit trail."
+        : "Above EUR 5,000: this is the second approval.", "note"));
+    }
+    if (v.next_step && !state.done) panel.append(el("p", v.next_step, "note"));
     if (!v.may_decide && !v.decision && v.waiting) {
       panel.append(el("p", "You can look at this invoice, but only " + v.request.recipient_name + " can decide on it.", "note"));
     }
+    if (v.queries && v.queries.length) panel.append(queriesBlock(v));
     panel.append(keyData(v), proposalBlock(v));
     if (v.decision) panel.append(decidedBlock(v));
     else if (v.may_decide) panel.append(decisionBlock(v));
+    else if (v.waiting_for_answer) panel.append(el("p", "This invoice was sent back with a question. It comes back here once Benjamin has answered it.", "note"));
     else if (!v.waiting) panel.append(el("p", "This invoice is " + v.status_text.toLowerCase() + ".", "note"));
     panel.append(fileBlock(v));
     return panel;
@@ -526,6 +596,21 @@
         const link = document.getElementById(id);
         if (link) link.hidden = false;
       }
+      showMailboxLink();
+    }
+  }
+
+  // The fake mailbox page exists only in demo mode (#135). Its stylesheet is a fixed public
+  // file, so asking for it says whether to show the nav item without touching any data.
+  // Only finance and admin get here, like on the other pages (#223).
+  async function showMailboxLink() {
+    const link = document.getElementById("nav-mailbox");
+    if (!link) return;
+    try {
+      const response = await fetch("/mailbox/app.css", { method: "GET", cache: "no-store" });
+      if (response.ok) link.hidden = false;
+    } catch (e) {
+      // no demo mailbox here
     }
   }
 

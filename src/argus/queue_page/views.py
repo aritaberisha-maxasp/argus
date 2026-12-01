@@ -21,6 +21,7 @@ from typing import Any
 
 from sqlalchemy import Connection, text
 
+from argus.approvals_page.query import query_of_exception
 from argus.cases.model import CaseKind, CaseStatus, ExceptionReason
 from argus.cases.store import list_open_exceptions
 from argus.intake.corrections import FIELDS
@@ -51,6 +52,13 @@ REASON_TEXT: dict[ExceptionReason, str] = {
     ExceptionReason.NO_ACCOUNT_PROPOSAL: "ARGUS cannot propose a G/L account and tax key",
     ExceptionReason.APPROVER_ABSENT: "The approver is away and the vendor has no deputy",
     ExceptionReason.APPROVER_ADDRESS_OUTSIDE: "The approver has an email address outside Max ASP",
+    ExceptionReason.SECOND_APPROVER_MISSING: (
+        "Above EUR 5,000, but nobody can give the second approval"
+    ),
+    ExceptionReason.SECOND_APPROVER_SAME_PERSON: (
+        "The second approver also gave the first approval, as approver of the vendor"
+    ),
+    ExceptionReason.APPROVER_QUERY: "The approver sent the invoice back with a question",
 }
 
 
@@ -77,6 +85,8 @@ class CaseSummary:
     document_number: str | None
     gross_cents: int | None
     currency: str | None
+    # When the case's newest approval request was escalated to finance (#40), or None.
+    escalated_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -113,6 +123,9 @@ class ExceptionDetail:
     account_enterable: bool = False
     # The facts in plain words, label and value, for the box "Why ARGUS stopped" (#188).
     fact_lines: list[tuple[str, str]] = field(default_factory=list)
+    # The approver's question, who asked and when, for an approver question (#192). The person
+    # answers it here, or rejects the invoice.
+    approver_query: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -186,7 +199,13 @@ def open_exception_detail(connection: Connection, exception_id: int) -> Exceptio
                 select e.id, e.reason, e.detail, e.facts, e.opened_at,
                        clock_timestamp() as now, e.case_id, e.email_id, e.statement_id,
                        c.kind, c.status, c.resume_status, c.document_number, c.gross_minor,
-                       c.currency, c.source_email_id
+                       c.currency, c.source_email_id,
+                       (select n.sent_at from approval_nudge n
+                        where n.case_id = c.id and n.kind = 'escalation'
+                          and n.sent_at is not null
+                          and n.clock_from = (select coalesce(q.clock_from, q.sent_at)
+                                              from approval_request q where q.case_id = c.id
+                                              order by q.id desc limit 1)) as escalated_at
                 from exception_item e left join invoice_case c on c.id = e.case_id
                 where e.id = :id and e.resolved_at is null
                 """
@@ -208,6 +227,7 @@ def open_exception_detail(connection: Connection, exception_id: int) -> Exceptio
             document_number=row["document_number"],
             gross_cents=row["gross_minor"],
             currency=row["currency"],
+            escalated_at=row["escalated_at"],
         )
     email_id: int | None = row["email_id"] if case is None else row["source_email_id"]
     received_at, sender = None, None
@@ -228,6 +248,25 @@ def open_exception_detail(connection: Connection, exception_id: int) -> Exceptio
         if found is not None:
             received_at, sender = found["received_at"], found["sender"]
     reason = ExceptionReason(row["reason"])
+    asked = None
+    if reason is ExceptionReason.APPROVER_QUERY:
+        found_query = query_of_exception(connection, row["id"])
+        if found_query is not None:
+            others: int = connection.execute(
+                text(
+                    "select count(*) from exception_item"
+                    " where case_id = :case and resolved_at is null and id <> :id"
+                ),
+                {"case": row["case_id"], "id": row["id"]},
+            ).scalar_one()
+            asked = {
+                "question": found_query.question,
+                "asked_by_name": found_query.asked_by_name,
+                "asked_as": found_query.asked_as,
+                "on_behalf_of_name": found_query.on_behalf_of_name,
+                "asked_at": found_query.asked_at.isoformat(),
+                "others_open": others,
+            }
     return ExceptionDetail(
         exception_id=row["id"],
         reason=reason,
@@ -246,6 +285,7 @@ def open_exception_detail(connection: Connection, exception_id: int) -> Exceptio
         read_values=read_values(connection, case.id) if case is not None else {},
         account_enterable=reason is ExceptionReason.NO_ACCOUNT_PROPOSAL and case is not None,
         fact_lines=fact_lines(row["facts"]),
+        approver_query=asked,
     )
 
 
