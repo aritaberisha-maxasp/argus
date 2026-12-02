@@ -104,6 +104,81 @@ def test_each_event_reads_as_a_sentence(
     assert describe(event, before, after, details) == sentence
 
 
+BOOKING_SENTENCES = [
+    (
+        "datev_booking_sent",
+        {
+            "document_number": "RE-1",
+            "vendor_account": "70001",
+            "gl_account": "4930",
+            "tax_key": "9",
+        },
+        "ARGUS sent the booking of invoice RE-1 to DATEV: vendor account 70001, G/L account 4930"
+        " with tax key 9",
+    ),
+    (
+        "booked_in_datev",
+        {"reference": "000123"},
+        "DATEV confirmed the booking with reference 000123",
+    ),
+    (
+        "booked_in_datev",
+        {"reference": "found:20260101:70001:RE-1", "found_by_lookup": True},
+        "DATEV confirmed the booking with reference found:20260101:70001:RE-1, found in DATEV"
+        " after the answer got lost",
+    ),
+    (
+        "booked_in_datev",
+        {
+            "reference": "found:20260101:70001:RE-1",
+            "found_by_lookup": True,
+            "found_before_sending": True,
+        },
+        "DATEV confirmed the booking with reference found:20260101:70001:RE-1, found in DATEV"
+        " before sending, so nothing was sent",
+    ),
+    (
+        "datev_booking_refused",
+        {"refusal": "period_closed"},
+        "DATEV refused the booking: the period is closed",
+    ),
+    (
+        "datev_booking_not_sent",
+        {},
+        "The booking did not reach DATEV, ARGUS sends it again",
+    ),
+    (
+        "datev_booking_unclear",
+        {},
+        "DATEV holds the invoice number with another amount",
+    ),
+]
+
+
+@pytest.mark.req("NF-01", "BK-07")
+@pytest.mark.parametrize(("event", "details", "sentence"), BOOKING_SENTENCES)
+def test_each_booking_event_reads_as_a_sentence(
+    event: str, details: dict[str, object], sentence: str
+) -> None:
+    assert describe(event, None, None, details) == sentence
+
+
+@pytest.mark.req("NF-01", "PR-04")
+def test_a_blank_tax_key_confirmed_on_purpose_says_so() -> None:
+    entered = {"gl_account": "4930", "tax_key": "", "source": "person"}
+    assert describe("account_proposed", None, None, entered) == (
+        "A person entered G/L account 4930 with no tax key"
+    )
+    confirmed = {**entered, "no_tax_key_confirmed": True}
+    assert describe("account_proposed", None, None, confirmed) == (
+        "A person entered G/L account 4930 with no tax key, confirmed on purpose"
+    )
+    at_approval = {**confirmed, "at_approval": True, "name": "Bea Test"}
+    assert describe("account_proposed", None, None, at_approval) == (
+        "Changed by Bea Test at approval: G/L account 4930 with no tax key, confirmed on purpose"
+    )
+
+
 def test_a_resolved_exception_names_how_it_ended() -> None:
     assert describe(
         "exception_resolved", None, None, {"reason": "booking_error", "outcome": "fixed_in_datev"}

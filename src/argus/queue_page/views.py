@@ -60,6 +60,7 @@ REASON_TEXT: dict[ExceptionReason, str] = {
     ),
     ExceptionReason.APPROVER_QUERY: "The approver sent the invoice back with a question",
     ExceptionReason.TRANSFER_TO_REMOVE: "Remove this transfer in Wise before releasing the batch",
+    ExceptionReason.TAX_KEY_UNCONFIRMED: "Nobody confirmed that this invoice has no tax key",
 }
 
 

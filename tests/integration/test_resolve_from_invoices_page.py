@@ -20,7 +20,7 @@ from argus.cases.store import create_case, get_case, move_case, open_exception, 
 from argus.documents.store import MemoryDocumentStore
 from argus.intake.duplicates import flag_if_duplicate
 from standins.entra.app import FakeEntra
-from tests.integration.approval_helpers import decide, prepare_for_approval
+from tests.integration.approval_helpers import book, decide, prepare_for_approval
 
 # Exceptions open only once ARGUS runs live (#72), like in the other page tests.
 pytestmark = [pytest.mark.req("EX-01", "NF-05", "NF-03"), pytest.mark.usefixtures("live")]
@@ -90,13 +90,11 @@ def case_in_exception(
                 assert decide(db, case_id)
                 current = step
                 continue
-            move_case(
-                db,
-                case_id,
-                expected=current,
-                to=step,
-                datev_booking_ref=f"DATEV-{number}" if step is CaseStatus.BOOKED else None,
-            )
+            if step is CaseStatus.BOOKED:
+                assert book(db, case_id, f"DATEV-{number}")  # as the booking job does (#41)
+                current = step
+                continue
+            move_case(db, case_id, expected=current, to=step)
         current = step
     with unit_of_work(app, INTAKE) as db:
         exception_id = open_exception(db, reason, "Detail for the person.", case_id=case_id)

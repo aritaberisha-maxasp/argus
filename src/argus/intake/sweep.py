@@ -11,7 +11,8 @@ folder (#26, :mod:`argus.intake.filing`). When :class:`Sorting` has DATEV, it th
 new case to its vendor account (#35, :mod:`argus.intake.vendors`) and proposes the G/L account
 and tax key from the vendor's booking history (#37, :mod:`argus.intake.accounts`). When
 :class:`Sorting` has approvals, it then sends every fully checked invoice to its approver
-(#191, :mod:`argus.intake.approvals`), with a Graph client of its own. Last, on a hand over day
+(#191, :mod:`argus.intake.approvals`), with a Graph client of its own. With DATEV it then books
+every approved invoice in DATEV (#41, :mod:`argus.booking`). Last, on a hand over day
 of the run calendar, it builds the payment run and sends Benjamin any queued notice to remove a
 transfer in Wise (#47, :mod:`argus.payments.daily`).
 
@@ -55,6 +56,7 @@ from typing import Protocol
 
 from sqlalchemy import Connection, Engine, text
 
+from argus.booking import BookingPass, book_approved
 from argus.cases.model import Actor, ExceptionReason
 from argus.cases.store import open_exception, unit_of_work
 from argus.datev.gateway import DatevGateway
@@ -194,6 +196,8 @@ class SweepResult:
     accounts: ProposalPass | None = None
     # Cases sent for approval and approval emails sent, and the rest of that pass (#191).
     approvals: ApprovalPass | None = None
+    # Approved invoices booked in DATEV, and the rest of that pass (#41).
+    bookings: BookingPass | None = None
     # The payment run built today, if any, and the stop notices sent (#47).
     payments: PaymentPass | None = None
 
@@ -512,6 +516,10 @@ def sweep(
             if sorting is not None and sorting.approvals is not None:
                 result.approvals = request_approvals(engine, sorting.approvals)
                 result.failed += result.approvals.failed
+            if sorting is not None and sorting.vendors is not None:
+                # After the approvals, so the payment run below already finds what was booked.
+                result.bookings = book_approved(engine, sorting.vendors)
+                result.failed += result.bookings.failed
         elif sorting is not None:
             seen = observe_person(engine, graph, sorting.person_folders, in_inbox)
             result.sorted_by_person = seen.sorted_by_person + seen.mapped_later
@@ -525,7 +533,7 @@ def sweep(
             "Mailbox sweep: %d in Inbox, %d new, %d stored, %d classified, %d routed, %d filed,"
             " %d proposed, %d sorted by a person, %d statement files, %d matched to a vendor,"
             " %d with an account proposed, %d sent for approval, %d approval emails sent,"
-            " %d taken into a payment run, %d stop notices sent, %d failed",
+            " %d booked in DATEV, %d taken into a payment run, %d stop notices sent, %d failed",
             result.listed,
             result.new,
             result.stored,
@@ -539,6 +547,7 @@ def sweep(
             result.accounts.proposed if result.accounts else 0,
             result.approvals.requested if result.approvals else 0,
             result.approvals.sent if result.approvals else 0,
+            result.bookings.booked if result.bookings else 0,
             len(result.payments.built.taken) if result.payments and result.payments.built else 0,
             result.payments.notices.sent if result.payments else 0,
             result.failed,

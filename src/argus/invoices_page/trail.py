@@ -95,6 +95,20 @@ EVENT_TEXT: dict[str, str] = {
     "approval_amount_checked": "ARGUS compared the invoice with EUR 5,000",
     "second_approver_set": "An admin set the second approver",
     "second_approver_removed": "An admin removed the second approver",
+    # Booking in DATEV (#41).
+    "datev_booking_sent": "ARGUS sent the booking to DATEV",
+    "booked_in_datev": "DATEV confirmed the booking",
+    "datev_booking_refused": "DATEV refused the booking",
+    "datev_booking_not_sent": "The booking did not reach DATEV, ARGUS sends it again",
+    "datev_booking_unclear": "DATEV holds the invoice number with another amount",
+}
+
+REFUSAL_TEXT = {
+    "period_closed": "the period is closed",
+    "unknown_account": "it does not know the vendor or G/L account",
+    "duplicate_document_number": "it already holds the invoice number",
+    "invalid": "it called the booking invalid",
+    "no_voucher_link": "there was no voucher link",
 }
 
 OUTCOME_TEXT: dict[Outcome, str] = {
@@ -251,12 +265,40 @@ def _euros(cents: int) -> str:
     return f"{whole:,}.{part:02d}"
 
 
+def _booking_text(event_type: str, details: dict[str, Any]) -> str | None:
+    """A sentence for the DATEV booking events (#41), or None to fall back to EVENT_TEXT."""
+    if event_type == "booked_in_datev" and details.get("reference"):
+        how = ""
+        if details.get("found_before_sending"):
+            how = ", found in DATEV before sending, so nothing was sent"
+        elif details.get("found_by_lookup"):
+            how = ", found in DATEV after the answer got lost"
+        return f"DATEV confirmed the booking with reference {details['reference']}{how}"
+    if event_type == "datev_booking_sent" and details.get("document_number"):
+        gl = details.get("gl_account")
+        key = f"tax key {details['tax_key']}" if details.get("tax_key") else "no tax key"
+        return (
+            f"ARGUS sent the booking of invoice {details['document_number']} to DATEV: vendor "
+            f"account {details.get('vendor_account')}, G/L account {gl} with {key}"
+        )
+    if event_type == "datev_booking_refused" and details.get("refusal") in REFUSAL_TEXT:
+        return f"DATEV refused the booking: {REFUSAL_TEXT[details['refusal']]}"
+    return None
+
+
 def describe(event_type: str, from_status: Any, to_status: Any, details: dict[str, Any]) -> str:
     """One plain sentence for an event of the trail."""
     if event_type.startswith("payment_") and (said := _payment_text(event_type, details)):
         return said
+    if event_type.startswith(("datev_booking_", "booked_in_datev")) and (
+        said := _booking_text(event_type, details)
+    ):
+        return said
     if event_type == "account_proposed" and details.get("gl_account"):
         key = f"tax key {details['tax_key']}" if details.get("tax_key") else "no tax key"
+        if not details.get("tax_key") and details.get("no_tax_key_confirmed"):
+            # The tick "No tax key on purpose" (#41) shows without opening the details.
+            key += ", confirmed on purpose"
         if details.get("at_approval") and details.get("name"):
             # The approver changed it on the approval page (#38); the reason is the comment.
             return (

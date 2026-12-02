@@ -254,7 +254,8 @@ def test_an_entered_account_is_cleaned() -> None:
         "9",
         "Office supplies as always",
     )
-    assert check_entered(Chart.SKR03, "4210", "", "Rent, tax free").tax_key == ""
+    entered = check_entered(Chart.SKR03, "4210", "", "Rent, tax free", no_tax_key=True)
+    assert (entered.tax_key, entered.no_tax_key_confirmed) == ("", True)
 
 
 @pytest.mark.parametrize(
@@ -278,6 +279,16 @@ def test_an_entered_account_the_person_can_fix_says_how(
 ) -> None:
     with pytest.raises(BadAccount, match=says):
         check_entered(Chart.SKR03, gl, tax_key, reason)
+
+
+@pytest.mark.req("BK-02")
+def test_a_blank_tax_key_needs_the_no_tax_key_tick() -> None:
+    """A blank tax key is booked only when the person meant it (#41, compliance on PR 190)."""
+    with pytest.raises(BadAccount, match="No tax key on purpose"):
+        check_entered(Chart.SKR03, "4210", "", "Rent, tax free")
+    with pytest.raises(BadAccount, match="Untick"):
+        check_entered(Chart.SKR03, "4930", "9", "Office supplies", no_tax_key=True)
+    assert not check_entered(Chart.SKR03, "4930", "9", "Office supplies").no_tax_key_confirmed
 
 
 def test_skr04_refuses_its_own_bank_accounts_when_entered() -> None:

@@ -189,6 +189,8 @@ class AccountProposal:
     # Why a person entered it, and when it was made (#38 shows both on the approval page).
     reason: str | None = None
     proposed_at: datetime | None = None
+    # A person ticked "no tax key on purpose" with a blank tax key (#41).
+    no_tax_key_confirmed: bool = False
 
 
 def current_proposal(connection: Connection, case_id: int) -> AccountProposal | None:
@@ -199,7 +201,7 @@ def current_proposal(connection: Connection, case_id: int) -> AccountProposal | 
                 """
                 select p.id, p.case_id, p.vendor_account, p.gl_account, p.tax_key, p.chart,
                        p.source, p.from_document_number, p.from_posting_date,
-                       p.proposed_by_name, p.reason, p.proposed_at
+                       p.proposed_by_name, p.reason, p.proposed_at, p.no_tax_key_confirmed
                 from account_proposal p join invoice_case c on c.id = p.case_id
                 where p.case_id = :id and p.vendor_account = c.partner_account
                 order by p.id desc limit 1
@@ -225,6 +227,7 @@ def current_proposal(connection: Connection, case_id: int) -> AccountProposal | 
         proposed_by_name=row["proposed_by_name"],
         reason=row["reason"],
         proposed_at=row["proposed_at"],
+        no_tax_key_confirmed=row["no_tax_key_confirmed"],
     )
 
 
@@ -460,10 +463,28 @@ class EnteredAccount:
     gl_account: str
     tax_key: str
     reason: str
+    # The person ticked "no tax key on purpose": a blank tax key is meant (#41). Only ever set
+    # together with a blank tax key.
+    no_tax_key_confirmed: bool = False
 
 
-def check_entered(chart: Chart, gl_account: str, tax_key: str, reason: str) -> EnteredAccount:
-    """The form's values, or BadAccount with a sentence for the person."""
+NO_TAX_KEY_TO_CONFIRM = (
+    'The tax key is empty. Tick "No tax key on purpose" if this invoice really has none (no'
+    " input VAT is reclaimed then), or enter the tax key."
+)
+
+
+def check_entered(
+    chart: Chart,
+    gl_account: str,
+    tax_key: str,
+    reason: str,
+    *,
+    no_tax_key: bool = False,
+) -> EnteredAccount:
+    """The form's values, or BadAccount with a sentence for the person. A blank tax key needs
+    ``no_tax_key``, the form's "No tax key on purpose" tick (#41, compliance review of PR 190):
+    ARGUS books a blank key a person entered only when it was meant."""
     gl = gl_account.strip()
     if not (gl.isascii() and gl.isdigit() and len(gl) == 4):
         raise BadAccount("Enter the G/L account as its four digits, for example 4930.")
@@ -476,10 +497,14 @@ def check_entered(chart: Chart, gl_account: str, tax_key: str, reason: str) -> E
     if not (key == "" or (key.isascii() and key.isdigit() and len(key) <= 4)):
         raise BadAccount("Enter the tax key as one to four digits, or leave it empty.")
     # Trimmed like the database's correction_trim, so zero width spaces alone are no reason.
+    if key == "" and not no_tax_key:
+        raise BadAccount(NO_TAX_KEY_TO_CONFIRM)
+    if key and no_tax_key:
+        raise BadAccount('Untick "No tax key on purpose", or leave the tax key empty.')
     why = trimmed_reason(reason)
     if not 3 <= len(why) <= 500:
         raise BadAccount("Say briefly why this account is right (3 to 500 characters).")
-    return EnteredAccount(gl, key, why)
+    return EnteredAccount(gl, key, why, no_tax_key_confirmed=no_tax_key)
 
 
 @dataclass(frozen=True)
@@ -507,9 +532,9 @@ def store_entered(
             """
             insert into account_proposal (case_id, exception_id, vendor_account, gl_account,
                                           tax_key, chart, source, reason, proposed_by_name,
-                                          proposed_by_address)
+                                          proposed_by_address, no_tax_key_confirmed)
             values (:case_id, :exception_id, :vendor, :gl, :tax_key, :chart, 'person', :reason,
-                    :name, :address)
+                    :name, :address, :no_tax_key)
             returning id
             """
         ),
@@ -523,6 +548,7 @@ def store_entered(
             "reason": entered.reason,
             "name": by.name,
             "address": by.sign_in_address,
+            "no_tax_key": entered.no_tax_key_confirmed,
         },
     ).scalar_one()
     return proposal_id

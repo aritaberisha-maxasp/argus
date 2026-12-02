@@ -120,6 +120,8 @@ class AccountForm(BaseModel):
     gl_account: Annotated[str, Field(max_length=40)]
     tax_key: Annotated[str, Field(max_length=40)]
     reason: Annotated[str, Field(max_length=2000)]
+    # "No tax key on purpose": needed with a blank tax key (#41).
+    no_tax_key: bool = False
 
 
 def _page_headers() -> dict[str, str]:
@@ -391,7 +393,9 @@ def install_approvals_page(
         #38, 23 Nov). The same rules as the queue form apply. Only the person asked."""
         only_the_one_asked(user, case_id)
         try:
-            entered = check_entered(chart, form.gl_account, form.tax_key, form.reason)
+            entered = check_entered(
+                chart, form.gl_account, form.tax_key, form.reason, no_tax_key=form.no_tax_key
+            )
         except BadAccount as problem:
             return _json({"problem": str(problem)}, status.HTTP_422_UNPROCESSABLE_ENTITY)
         by = EnteredBy(user.actor, user.name, user.sign_in_address)
