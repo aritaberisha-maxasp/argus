@@ -206,6 +206,14 @@ def approved_case(app: Engine, vendor: str, store: MemoryDocumentStore | None, *
     return case_id
 
 
+def case_of(app: Engine, case_id: int) -> Any:
+    """The case, read on a connection that is closed again at once. A connection left open
+    holds its locks until garbage collection, and a later test that migrates the schema then
+    waits on it forever (the CI hang on PR 226)."""
+    with app.connect() as connection:
+        return get_case(connection, case_id)
+
+
 def bookings(fake: TestClient) -> list[dict[str, Any]]:
     return [s["accounting_records"][0] for s in fake.get("/_fake/bookings").json()]
 
@@ -268,7 +276,7 @@ def test_an_approved_invoice_is_booked_with_every_field_and_its_reference(
     assert record["contra_account_number"] == 4930
     assert record["tax_key"] == "9"
     assert record["date"] == "2026-11-02"
-    assert record["document_field1"] == get_case(app.connect(), case_id).document_number
+    assert record["document_field1"] == case_of(app, case_id).document_number
     assert (record["net_amount"], record["tax_amount"], record["amount"]) == (
         "100.00",
         "19.00",
@@ -464,7 +472,7 @@ def test_only_an_approved_case_is_booked(
     with unit_of_work(app, INTAKE) as db:
         assert send_for_approval(db, first_only)
         _first_approval_only(db, first_only)
-    assert get_case(app.connect(), first_only).status is CaseStatus.AWAITING_APPROVAL
+    assert case_of(app, first_only).status is CaseStatus.AWAITING_APPROVAL
 
     done = book_approved(app, datev, cases=[waiting, first_only], live=always_live)
 
@@ -551,7 +559,7 @@ def test_other_currencies_and_credit_notes_wait_until_their_stories(
 
     assert (done.waiting, done.booked, done.stopped) == (2, 0, 0)
     assert bookings(fake) == []
-    assert get_case(app.connect(), usd).status is CaseStatus.APPROVED
+    assert case_of(app, usd).status is CaseStatus.APPROVED
 
 
 def test_nothing_is_sent_in_shadow_mode(
@@ -569,7 +577,7 @@ def test_nothing_is_sent_in_shadow_mode(
 
     assert bookings(fake) == []
     assert attempts(app, case_id) == []
-    assert get_case(app.connect(), case_id).status is CaseStatus.APPROVED
+    assert case_of(app, case_id).status is CaseStatus.APPROVED
 
 
 # -------------------------------------------------------------------- DATEV refuses
@@ -586,7 +594,7 @@ def test_a_closed_period_sends_the_case_to_the_exception_queue(
 
     assert (done.refused, done.booked) == (1, 0)
     assert bookings(fake) == []
-    assert get_case(app.connect(), case_id).status is CaseStatus.EXCEPTION
+    assert case_of(app, case_id).status is CaseStatus.EXCEPTION
     found = open_exception_of(app, case_id)
     assert found.reason is ExceptionReason.BOOKING_ERROR
     assert "02.11.2026 is closed" in found.detail
@@ -601,7 +609,7 @@ def test_a_closed_period_sends_the_case_to_the_exception_queue(
         resolve_exception(db, found.id, Outcome.FIXED_IN_DATEV, resolution="Period reopened")
     assert book_approved(app, datev, cases=[case_id], live=always_live).booked == 1
     assert len(bookings(fake)) == 1
-    assert get_case(app.connect(), case_id).status is CaseStatus.BOOKED
+    assert case_of(app, case_id).status is CaseStatus.BOOKED
 
 
 @pytest.mark.req("EX-01", "VM-03")
@@ -672,7 +680,7 @@ def test_a_lost_answer_is_looked_up_and_the_booking_is_not_sent_again(
     assert (done.booked, done.found_by_lookup) == (1, 1)
     assert losing.sent == 1
     assert len(bookings(fake)) == 1
-    case = get_case(app.connect(), case_id)
+    case = case_of(app, case_id)
     assert case.status is CaseStatus.BOOKED
     assert case.datev_booking_ref == f"found:20260101:{vendor}:{case.document_number}"
     [attempt] = attempts(app, case_id)
@@ -846,7 +854,7 @@ def test_booked_by_hand_after_a_refusal_then_carry_on_sends_nothing(
     assert (done.booked, done.found_before_sending) == (1, 1)
     assert gateway.sent == 1  # only the refused first try
     assert bookings(fake) == []
-    case = get_case(app.connect(), case_id)
+    case = case_of(app, case_id)
     assert case.status is CaseStatus.BOOKED
     assert case.datev_booking_ref == f"found:20260101:{vendor}:{case.document_number}"
     refused, held = attempts(app, case_id)
@@ -871,7 +879,7 @@ def test_booked_by_hand_before_argus_ever_sent_it_is_not_sent(
     done = book_approved(app, gateway, cases=[case_id], live=always_live, today=december)
 
     assert (done.booked, done.found_before_sending, gateway.sent) == (1, 1, 0)
-    assert get_case(app.connect(), case_id).status is CaseStatus.BOOKED
+    assert case_of(app, case_id).status is CaseStatus.BOOKED
     assert [k for k, _ in events(app, case_id)] == ["booked_in_datev"]
 
 
@@ -900,7 +908,7 @@ def test_held_by_datev_with_another_amount_goes_to_a_person_and_nothing_is_sent(
         resolve_exception(db, found.id, Outcome.FIXED_IN_DATEV, resolution="Amount corrected")
     again = book_approved(app, gateway, cases=[case_id], live=always_live, today=december)
     assert (again.booked, again.found_before_sending, gateway.sent) == (1, 1, 0)
-    assert get_case(app.connect(), case_id).status is CaseStatus.BOOKED
+    assert case_of(app, case_id).status is CaseStatus.BOOKED
 
 
 @pytest.mark.req("IN-10")
@@ -930,7 +938,7 @@ def test_an_invoice_in_datev_before_argus_sends_is_linked_not_booked_again(
 
     assert (done.booked, done.found_before_sending, done.refused) == (1, 1, 0)
     assert len(bookings(fake)) == 1
-    assert get_case(app.connect(), case_id).status is CaseStatus.BOOKED
+    assert case_of(app, case_id).status is CaseStatus.BOOKED
     assert [a.outcome for a in attempts(app, case_id)] == ["booked"]
 
 
@@ -959,7 +967,7 @@ def test_a_corrected_amount_after_a_lost_answer_is_linked_not_booked_again(
 
     assert (done.booked, done.found_before_sending, gateway.sent) == (1, 1, 0)
     assert bookings(fake) == []
-    assert get_case(app.connect(), case_id).status is CaseStatus.BOOKED
+    assert case_of(app, case_id).status is CaseStatus.BOOKED
     assert [a.outcome for a in attempts(app, case_id)] == ["unclear", "booked"]
 
 
@@ -994,7 +1002,7 @@ def test_when_datev_cannot_be_asked_first_nothing_is_sent(
 
     assert (done.failed, done.booked, gateway.sent) == (1, 0, 0)
     assert attempts(app, case_id) == []
-    assert get_case(app.connect(), case_id).status is CaseStatus.APPROVED
+    assert case_of(app, case_id).status is CaseStatus.APPROVED
 
 
 def test_a_found_record_must_be_booked_and_found_by_lookup(
