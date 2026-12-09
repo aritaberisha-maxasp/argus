@@ -214,7 +214,7 @@ NOTES: dict[ExceptionReason, str] = {
     ExceptionReason.WISE_RATE_MISSING: (
         "ARGUS keeps trying to read the Wise rate on every sweep. Once it has the rate, it"
         " carries on by itself and checks the invoice against EUR 5,000, so this page can only"
-        " reject the invoice. If Wise keeps failing, ask the admin to check the Wise token."
+        " reject the invoice. If this stays, ask the admin to check the Wise connection."
     ),
     ExceptionReason.PAYMENT_FAILED: (
         "A failed payment cannot be resolved from this page yet. It depends on the payment run."

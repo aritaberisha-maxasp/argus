@@ -371,3 +371,64 @@ def test_no_reminder_or_escalation_while_it_only_waits_for_the_rate(
             ).scalar_one()
             == 0
         )
+
+
+@pytest.mark.usefixtures("live", "second")
+def test_below_the_line_it_still_carries_on_when_another_exception_held_the_case(
+    app: Engine, mailbox: FastAPI
+) -> None:
+    """Code review of PR 227: the rate comes while another exception also holds the case. Once
+    that one ends too, the next sweep completes the approval instead of leaving it waiting."""
+    case_id, decided_at = approved_in_usd(app, mailbox, 100_000)
+    sweep(app, mailbox, case_id, WISE_DOWN, late(decided_at))
+    with unit_of_work(app, Actor.system("approval-request")) as db:
+        other: int = db.execute(
+            text(
+                "insert into exception_item (case_id, reason, detail)"
+                " values (:id, 'uncertain_classification', 'Something else') returning id"
+            ),
+            {"id": case_id},
+        ).scalar_one()
+
+    back = sweep(app, mailbox, case_id, WISE_UP, late(decided_at))
+    assert (back.rates_read, back.rate_unflagged, back.completed) == (1, 1, 0)
+    assert status_of(app, case_id) is CaseStatus.EXCEPTION
+
+    with unit_of_work(app, FINANCE) as db:
+        db.execute(text("select set_config('argus.actor_name', 'Arita Test', true)"))
+        db.execute(
+            text(
+                "update exception_item set outcome = 'accepted_with_comment',"
+                " resolution = 'Checked' where id = :id"
+            ),
+            {"id": other},
+        )
+        db.execute(
+            text(
+                "update invoice_case set status = 'awaiting_approval'"
+                " where id = :id and status = 'exception'"
+            ),
+            {"id": case_id},
+        )
+    assert status_of(app, case_id) is CaseStatus.AWAITING_APPROVAL
+
+    later = sweep(app, mailbox, case_id, WISE_UP, late(decided_at) + timedelta(hours=1))
+    assert later.completed == 1
+    assert status_of(app, case_id) is CaseStatus.APPROVED
+
+
+@pytest.mark.usefixtures("live", "second")
+def test_a_rate_that_cannot_be_stored_is_flagged_too(
+    app: Engine, mailbox: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case_id, decided_at = approved_in_usd(app, mailbox)
+
+    def broken(*_: Any, **__: Any) -> None:
+        raise RuntimeError("database refused the rate")
+
+    monkeypatch.setattr("argus.intake.approvals._store_rate", broken)
+    result = sweep(app, mailbox, case_id, WISE_UP, late(decided_at))
+
+    assert (result.rate_waiting, result.rate_flagged) == (1, 1)
+    assert status_of(app, case_id) is CaseStatus.EXCEPTION
+    assert len(wise_exceptions(app, case_id)) == 1

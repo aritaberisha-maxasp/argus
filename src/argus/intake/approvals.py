@@ -481,6 +481,47 @@ def _read_rates(
             log.exception("Wise rate for case %s not stored, next sweep retries", case_id)
             result.rate_waiting += 1
             result.failed += 1
+            _flag_if_due(engine, row, now(), result)
+    _complete_held(engine, only, result)
+
+
+# First approvals at or below the line whose Wise rate is stored, but whose case could not move
+# on when it was: another exception still held it after wise_rate_missing ended (code review of
+# PR 227). Once nothing holds it, the pass completes the approval the person gave.
+_HELD_BELOW_LINE = """
+    select c.id as case_id
+    from invoice_case c
+    join lateral (
+      select * from approval_request where case_id = c.id order by id desc limit 1
+    ) q on true
+    join approval_decision d on d.request_id = q.id and d.decision = 'approved'
+    join approval_amount m on m.decision_id = d.id and m.source = 'wise' and not m.above_line
+    where c.status = 'awaiting_approval' and q.step = 'first'
+      and not exists (select 1 from exception_item e
+                      where e.case_id = c.id and e.resolved_at is null)
+      and (cast(:only as bigint[]) is null or c.id = any(cast(:only as bigint[])))
+    order by c.id
+"""
+
+
+def _complete_held(engine: Engine, only: list[int] | None, result: ApprovalPass) -> None:
+    with engine.connect() as connection:
+        work = [row.case_id for row in connection.execute(text(_HELD_BELOW_LINE), {"only": only})]
+    for case_id in work:
+        try:
+            with unit_of_work(engine, APPROVAL_ACTOR) as db:
+                db.execute(
+                    text("select id from invoice_case where id = :id for update"), {"id": case_id}
+                )
+                if get_case(db, case_id).status is not CaseStatus.AWAITING_APPROVAL:
+                    continue  # moved on since the work was listed
+                move_case(
+                    db, case_id, expected=CaseStatus.AWAITING_APPROVAL, to=CaseStatus.APPROVED
+                )
+                result.completed += 1
+        except Exception:
+            log.exception("Approval of case %s not completed, next sweep retries", case_id)
+            result.failed += 1
 
 
 def _flag_if_due(engine: Engine, row: Any, at: datetime, result: ApprovalPass) -> None:
