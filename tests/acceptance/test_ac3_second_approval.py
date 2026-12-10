@@ -5,6 +5,8 @@ Passes when nothing is booked after the first approval and the booking appears o
 second (test strategy).
 """
 
+from typing import Any
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, text
@@ -42,7 +44,7 @@ def test_e05_is_booked_only_after_the_second_approval(app: Engine, intake_run: I
 
         first = book_approved(app, datev, cases=[case_id], live=_always_live)
 
-        assert get_case(app.connect(), case_id).status is CaseStatus.AWAITING_APPROVAL
+        assert _case(app, case_id).status is CaseStatus.AWAITING_APPROVAL
         assert (first.booked, first.stopped) == (0, 0)
         assert fake.get("/_fake/bookings").json() == []
 
@@ -72,7 +74,7 @@ def test_e05_is_booked_only_after_the_second_approval(app: Engine, intake_run: I
         record = booked["accounting_records"][0]
         assert str(record["account_number"]) == case["partner_account"]
         assert record["amount"] == "8925.00"
-    assert get_case(app.connect(), case_id).status is CaseStatus.BOOKED
+    assert _case(app, case_id).status is CaseStatus.BOOKED
 
 
 @pytest.mark.req("AC-3", "AP-09")
@@ -81,3 +83,11 @@ def test_exactly_eur_5000_gross_needs_one_approval_and_one_cent_more_needs_two()
     """The limit is above EUR 5,000.00 gross: exactly 5,000.00 needs one approval, 5,000.01
     needs the second one."""
     pytest.fail("write this scenario when #39 is built")
+
+
+def _case(app: Engine, case_id: int) -> Any:
+    """The case, read on a connection that is closed again at once. A connection left open
+    keeps its locks until garbage collection, and a test that migrates the schema later in the
+    same run then waits on it forever (the CI hang on PR 226)."""
+    with app.connect() as connection:
+        return get_case(connection, case_id)

@@ -43,6 +43,7 @@
     forward_failed: { label: "Forward failed", one: "Failed forward", many: "Failed forwards" },
     audit_copy_failed: { label: "Audit copy failed", one: "Failed audit copy", many: "Failed audit copies" },
     audit_check_failed: { label: "Audit check failed", one: "Failed audit check", many: "Failed audit checks" },
+    values_to_check: { label: "Values to check", one: "Invoice to check", many: "Invoices to check" },
     no_account_proposal: { label: "No G/L account", one: "No G/L account", many: "No G/L accounts" },
     approver_absent: { label: "Approver away", one: "Approver away", many: "Approvers away" },
     approver_address_outside: { label: "Approver address", one: "Outside approver address", many: "Outside approver addresses" },

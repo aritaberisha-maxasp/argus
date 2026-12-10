@@ -5,6 +5,7 @@ email is shown. The tests with real exceptions are in tests/integration/test_que
 """
 
 import hashlib
+import re
 from datetime import UTC, date, datetime
 from email.message import EmailMessage
 from importlib.resources import files
@@ -195,6 +196,35 @@ def test_without_sign_in_settings_the_page_says_so() -> None:
 
 def test_every_reason_has_plain_words() -> None:
     assert set(REASON_TEXT) == set(ExceptionReason)
+
+
+def page_reasons() -> set[str]:
+    script = (STATIC / "app.js").read_text(encoding="utf-8")
+    table = re.search(r"const REASONS = \{\n(.*?)\n  \};", script, re.DOTALL)
+    assert table, "REASONS table not found in app.js"
+    return set(re.findall(r"^\s{4}(\w+): \{", table.group(1), re.MULTILINE))
+
+
+def test_every_reason_has_a_short_label_on_the_page() -> None:
+    # Without an entry the tab, pill and counts fall back to the long sentence (#197).
+    missing = {reason.value for reason in ExceptionReason} - page_reasons()
+    assert not missing, f"add these to REASONS in app.js: {sorted(missing)}"
+
+
+def test_values_to_check_has_short_words() -> None:
+    script = (STATIC / "app.js").read_text(encoding="utf-8")
+
+    assert (
+        'values_to_check: { label: "Values to check", one: "Invoice to check", '
+        'many: "Invoices to check" }'
+    ) in script
+
+
+def test_error_text_inside_a_block_shows_in_the_warning_colour() -> None:
+    # ".block p" is more specific than ".problem", so the block needs its own rule (#197).
+    style = (STATIC / "app.css").read_text(encoding="utf-8")
+
+    assert re.search(r"^\.block \.problem \{[^}]*color: var\(--flag\);", style, re.MULTILINE)
 
 
 def berlin(day: str, hour: int = 10) -> datetime:

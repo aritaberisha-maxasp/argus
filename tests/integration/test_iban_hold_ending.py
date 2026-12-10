@@ -7,6 +7,8 @@ database refuses ``fixed_in_datev`` from anyone else. Every rule is tested with 
 argus_app. Every name, number and address is made up.
 """
 
+from typing import Any
+
 import pytest
 from sqlalchemy import Engine, text
 from sqlalchemy.exc import DBAPIError
@@ -52,7 +54,7 @@ def test_a_person_cannot_end_an_iban_hold_as_fixed_in_datev(app: Engine, owner: 
         resolve_exception(db, exception_id, Outcome.FIXED_IN_DATEV, resolution=COMMENT)
 
     assert is_open(owner, exception_id)
-    assert get_case(app.connect(), case_id).status is S.EXCEPTION
+    assert _case(app, case_id).status is S.EXCEPTION
 
 
 @pytest.mark.parametrize(
@@ -69,7 +71,7 @@ def test_no_other_job_ends_an_iban_hold_as_fixed_in_datev(
         )
 
     assert is_open(owner, exception_id)
-    assert get_case(app.connect(), case_id).status is S.EXCEPTION
+    assert _case(app, case_id).status is S.EXCEPTION
 
 
 def test_an_iban_hold_cannot_end_with_no_actor_set(app: Engine, owner: Engine) -> None:
@@ -95,7 +97,7 @@ def test_the_vendor_match_still_ends_the_hold_after_a_refused_try(
     with unit_of_work(app, VENDOR_MATCH) as db:
         resolve_exception(db, exception_id, Outcome.FIXED_IN_DATEV)
 
-    assert get_case(app.connect(), case_id).status is S.RECEIVED
+    assert _case(app, case_id).status is S.RECEIVED
     row = row_of(owner, exception_id)
     assert (row["outcome"], row["resolved_by"]) == ("fixed_in_datev", "system:vendor-match")
     assert resolved_event(owner, exception_id) == {
@@ -117,7 +119,7 @@ def test_a_person_can_still_reject_an_iban_hold(app: Engine, owner: Engine) -> N
             closed_reason=ClosedReason.REJECTED,
         )
 
-    assert get_case(app.connect(), case_id).status is S.CLOSED
+    assert _case(app, case_id).status is S.CLOSED
     row = row_of(owner, exception_id)
     assert (row["outcome"], row["resolved_by_name"]) == ("rejected", "Benjamin Test")
 
@@ -141,3 +143,11 @@ def test_holds_resolved_before_0018_stay_as_they_were(app: Engine, owner: Engine
     assert {i: row_of(owner, i) for i in (by_person, by_job)} == before
     assert before[by_person]["resolved_by"] == f"user:{BENJAMIN.name}"
     assert before[by_job]["resolved_by"] == "system:vendor-match"
+
+
+def _case(app: Engine, case_id: int) -> Any:
+    """The case, read on a connection that is closed again at once. A connection left open
+    keeps its locks until garbage collection, and a test that migrates the schema later in the
+    same run then waits on it forever (the CI hang on PR 226)."""
+    with app.connect() as connection:
+        return get_case(connection, case_id)
