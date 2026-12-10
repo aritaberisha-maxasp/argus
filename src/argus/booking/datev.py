@@ -691,7 +691,8 @@ def _look_up(engine: Engine, datev: DatevGateway, attempt: int, result: BookingP
                 f"ARGUS sent this invoice to DATEV, but the answer got lost. DATEV now holds "
                 f"invoice number {sent.document_number} on vendor account "
                 f"{sent.vendor_account}, but with another amount or G/L account than "
-                f"{_eur(sent.gross_minor)} on {sent.gl_account}. Check in DATEV what was "
+                f"{_eur(sent.gross_minor)} on {sent.gl_account}. It may also be a payment "
+                "under the same number. Check in DATEV what was "
                 "booked and correct it there. Then pick “Fixed in DATEV, carry on”: ARGUS looks "
                 "again and takes it as booked once amount and G/L account match, so it is never "
                 "booked twice. " + REJECT_ONLY,

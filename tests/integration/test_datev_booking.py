@@ -990,6 +990,45 @@ def test_a_payment_under_the_same_number_and_amount_is_not_taken_for_the_booking
     assert "may also be a payment" in found.detail
 
 
+@pytest.mark.req("IN-10", "EX-01")
+def test_after_a_lost_answer_a_payment_under_the_same_number_is_not_taken_for_the_booking(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    """Code review and compliance re-check of PR 226: the lookup after a lost answer also
+    needs the G/L account. A payment on the bank account (1200) with the invoice's number and
+    amount is not this booking: a person checks, and nothing is sent."""
+    case_id = approved_case(app, vendor, store)
+    gateway = BookedByHand(datev)
+    with unit_of_work(app, BOOKING_ACTOR) as db:
+        _open_attempt(db, case_id)
+    gateway.book_by_hand(vendor, number_of(app, case_id), "119.00", date(2026, 11, 2), 1200)
+
+    done = book_approved(app, gateway, cases=[case_id], live=always_live, today=december)
+
+    assert (done.booked, done.unclear, gateway.sent) == (0, 1, 0)
+    assert case_of(app, case_id).status is CaseStatus.EXCEPTION
+    assert [a.outcome for a in attempts(app, case_id)] == ["unclear"]
+    assert "may also be a payment" in open_exception_of(app, case_id).detail
+
+
+@pytest.mark.req("IN-10", "EX-01")
+def test_after_a_lost_answer_another_gl_account_is_not_taken_for_the_booking(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    """Same number and amount, but on another G/L account than ARGUS sent (4980, not 4930)."""
+    case_id = approved_case(app, vendor, store)
+    gateway = BookedByHand(datev)
+    with unit_of_work(app, BOOKING_ACTOR) as db:
+        _open_attempt(db, case_id)
+    gateway.book_by_hand(vendor, number_of(app, case_id), "119.00", date(2026, 11, 2), 4980)
+
+    done = book_approved(app, gateway, cases=[case_id], live=always_live, today=december)
+
+    assert (done.booked, done.unclear, gateway.sent) == (0, 1, 0)
+    assert case_of(app, case_id).status is CaseStatus.EXCEPTION
+    assert "G/L account" in open_exception_of(app, case_id).detail
+
+
 @pytest.mark.req("IN-10")
 def test_when_datev_cannot_be_asked_first_nothing_is_sent(
     app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
