@@ -446,6 +446,10 @@ textarea {
 
 .correction { display: flex; flex-direction: column; gap: 14px; max-width: 520px; }
 .correction .field { display: flex; flex-direction: column; gap: 6px; margin: 0; }
+/* "No tax key on purpose" (#41): the box sits before its label, on one line. */
+.correction .field.tick { flex-direction: row; align-items: center; gap: 8px; }
+.correction .field.tick input { width: 20px; height: 20px; min-height: 0; flex: none; margin: 0; }
+.correction .field.tick label { color: var(--text); }
 .correction label { font-size: 13px; color: var(--muted); }
 .correction input {
   width: 100%;

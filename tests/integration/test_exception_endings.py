@@ -30,7 +30,7 @@ from argus.cases.store import (
     resolve_exception,
     unit_of_work,
 )
-from tests.integration.approval_helpers import decide, prepare_for_approval
+from tests.integration.approval_helpers import book, decide, prepare_for_approval
 from tests.integration.conftest import migrate
 
 pytestmark = pytest.mark.req("EX-01", "NF-01")
@@ -83,6 +83,9 @@ def walk(app: Engine, case_id: int, *statuses: CaseStatus) -> None:
                 assert decide(db, case_id)
                 continue
             ref = f"DATEV-ENDINGS-{case_id}" if to is S.BOOKED else None
+            if case.status is S.APPROVED and to is S.BOOKED:
+                book(db, case_id, ref)  # as the booking job does (#41)
+                continue
             move_case(db, case_id, expected=case.status, to=to, datev_booking_ref=ref)
 
 
@@ -152,7 +155,7 @@ def test_a_job_cannot_let_a_case_carry_on(
     ):
         resolve_exception(db, exception_id, outcome, resolution="the job says so")
 
-    assert get_case(app.connect(), case_id).status is S.EXCEPTION
+    assert _case(app, case_id).status is S.EXCEPTION
 
 
 @pytest.mark.req("EX-02")
@@ -194,7 +197,7 @@ def test_a_person_with_a_reason_lets_a_failed_check_carry_on(
     with unit_of_work(app, BENJAMIN) as db:
         resolve_exception(db, exception_id, outcome, resolution=COMMENT)
 
-    assert get_case(app.connect(), case_id).status is S.RECEIVED
+    assert _case(app, case_id).status is S.RECEIVED
     assert row_of(owner, exception_id)["outcome"] == outcome.value
 
 
@@ -231,7 +234,7 @@ def test_the_listed_automatic_endings_need_no_person(
     with unit_of_work(app, Actor.system(job)) as db:
         resolve_exception(db, exception_id, outcome)
 
-    assert get_case(app.connect(), case_id).status is S.RECEIVED
+    assert _case(app, case_id).status is S.RECEIVED
 
 
 @pytest.mark.parametrize(
@@ -270,7 +273,7 @@ def test_the_iban_recheck_still_ends_a_hold_by_itself(app: Engine, owner: Engine
     with unit_of_work(app, VENDOR_MATCH) as db:
         resolve_exception(db, exception_id, Outcome.FIXED_IN_DATEV)
 
-    assert get_case(app.connect(), case_id).status is S.RECEIVED
+    assert _case(app, case_id).status is S.RECEIVED
     row = row_of(owner, exception_id)
     assert row["resolved_by"] == "system:vendor-match"
     assert (row["resolved_by_name"], row["resolved_by_address"]) == (None, None)
@@ -284,7 +287,7 @@ def test_the_vendor_match_ends_an_unknown_vendor_once_the_case_has_its_account(
     with unit_of_work(app, VENDOR_MATCH) as db:
         resolve_exception(db, exception_id, Outcome.FIXED_IN_DATEV, resolution="matched")
 
-    assert get_case(app.connect(), case_id).status is S.RECEIVED
+    assert _case(app, case_id).status is S.RECEIVED
 
 
 @pytest.mark.parametrize(
@@ -356,7 +359,7 @@ def test_a_booked_or_paid_invoice_is_not_closed_through_the_queue(
             case_to=S.CLOSED,
             closed_reason=ClosedReason.REJECTED,
         )
-    assert get_case(app.connect(), case_id).status is S.EXCEPTION
+    assert _case(app, case_id).status is S.EXCEPTION
 
 
 @pytest.mark.parametrize("kind", [CaseKind.INCOMING_INVOICE, CaseKind.INCOMING_CREDIT_NOTE])
@@ -378,7 +381,7 @@ def test_an_incoming_invoice_before_booking_may_still_be_rejected(
             closed_reason=ClosedReason.REJECTED,
         )
 
-    assert get_case(app.connect(), case_id).status is S.CLOSED
+    assert _case(app, case_id).status is S.CLOSED
 
 
 # --- The person's name and sign in address (ADR 0008) ---
@@ -547,3 +550,11 @@ def test_the_name_and_address_stay_out_of_the_actors_repr() -> None:
     assert "Benjamin Test" not in shown
     assert "benjamin@max-asp-test.example" not in shown
     assert Actor.user(BENJAMIN.name) == BENJAMIN  # the object ID alone says who it is
+
+
+def _case(app: Engine, case_id: int) -> Any:
+    """The case, read on a connection that is closed again at once. A connection left open
+    keeps its locks until garbage collection, and a test that migrates the schema later in the
+    same run then waits on it forever (the CI hang on PR 226)."""
+    with app.connect() as connection:
+        return get_case(connection, case_id)

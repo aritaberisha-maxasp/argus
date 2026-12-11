@@ -42,7 +42,7 @@ from argus.cases.store import (
     verify_chain,
 )
 from argus.payments.choices import PaymentChoice, make_choice
-from tests.integration.approval_helpers import decide, prepare_for_approval
+from tests.integration.approval_helpers import book, confirm_booking, decide, prepare_for_approval
 from tests.integration.conftest import head, migrate
 
 S = CaseStatus
@@ -112,6 +112,9 @@ def walk(app: Engine, case_id: int, *statuses: CaseStatus, actor: Actor = INTAKE
                 assert decide(db, case_id)
                 continue
             ref = f"DATEV-TEST-{case_id}" if to is S.BOOKED and not case.datev_booking_ref else None
+            if case.status is S.APPROVED and to is S.BOOKED:
+                assert book(db, case_id, ref)  # as the booking job does (#41)
+                continue
             assert move_case(db, case_id, expected=case.status, to=to, datev_booking_ref=ref)
 
 
@@ -503,18 +506,18 @@ def test_the_datev_booking_reference_is_stored_once(app: Engine) -> None:
     walk(app, case_id, S.AWAITING_APPROVAL, S.APPROVED)
 
     with (
-        pytest.raises(CaseRuleBroken, match="booked_needs_datev_reference"),
+        pytest.raises(CaseRuleBroken, match="once DATEV confirmed"),
         unit_of_work(app, Actor.system("booking")) as db,
     ):
         move_case(db, case_id, expected=S.APPROVED, to=S.BOOKED)
 
     with unit_of_work(app, Actor.system("booking")) as db:
-        move_case(db, case_id, expected=S.APPROVED, to=S.BOOKED, datev_booking_ref="DATEV-TEST-1")
+        assert book(db, case_id, "DATEV-REF-ONCE")
 
     with unit_of_work(app, INTAKE) as db:
-        assert get_case(db, case_id).datev_booking_ref == "DATEV-TEST-1"
+        assert get_case(db, case_id).datev_booking_ref == "DATEV-REF-ONCE"
         booked = next(e for e in trace(db, case_id) if e.to_status is S.BOOKED)
-    assert booked.details == {"datev_booking_ref": {"old": None, "new": "DATEV-TEST-1"}}
+    assert booked.details == {"datev_booking_ref": {"old": None, "new": "DATEV-REF-ONCE"}}
 
     with pytest.raises(CaseRuleBroken, match="already set"), unit_of_work(app, INTAKE) as db:
         db.execute(
@@ -881,7 +884,11 @@ def test_the_trace_shows_the_email_and_every_step(app: Engine) -> None:
         "approval_amount_checked",
         "approval_requested",
         "approval_decided",
-    ] + ["status_changed"] * 4
+        "status_changed",
+        # Sent to DATEV and confirmed before the case is marked booked (#41).
+        "datev_booking_sent",
+        "booked_in_datev",
+    ] + ["status_changed"] * 3
     assert events[-1].to_status is S.PAID
     assert all(e.actor and e.occurred_at for e in events)
 
@@ -1083,13 +1090,13 @@ def test_a_temporary_table_cannot_stand_in_for_the_real_ones(app: Engine, owner:
                 text("update invoice_case set status = 'paid' where id = :id"), {"id": case_id}
             )
         db.rollback()
+        confirm_booking(db, case_id, f"DATEV-TEMP-{case_id}")  # DATEV booked it (#41)
         db.execute(text("select set_config('argus.actor', 'system:qa', true)"))
         db.execute(
             text(
-                "update invoice_case set status = 'booked', datev_booking_ref = 'DATEV-TEMP' "
-                "where id = :id"
+                "update invoice_case set status = 'booked', datev_booking_ref = :ref where id = :id"
             ),
-            {"id": case_id},
+            {"id": case_id, "ref": f"DATEV-TEMP-{case_id}"},
         )
         db.commit()
         fake_events = db.execute(text("select count(*) from pg_temp.audit_event")).scalar()

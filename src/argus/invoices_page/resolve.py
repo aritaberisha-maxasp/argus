@@ -43,6 +43,9 @@ What each exception can end as here:
 - **Payment failed**: nothing yet. Where the case goes depends on the payment run (#40 onwards).
 - **Customer question**: answered, the case carries on.
 - **Booking error**: fixed in DATEV, the case carries on.
+- **Blank tax key to confirm**: no tax key is right, the case carries on and is booked without
+  one (#41). The G/L account and tax key cannot change after approval, so a wrong one means
+  rejecting the invoice.
 - **Every other reason**: checked, the case carries on, or reject the invoice.
 
 Rejecting or confirming a duplicate closes the case, so it is offered only when:
@@ -130,6 +133,13 @@ REMOVED_IN_WISE = Choice(
     case_to=CaseStatus.BOOKED,
 )
 
+NO_TAX_KEY_IS_RIGHT = Choice(
+    Outcome.ACCEPTED_WITH_COMMENT,
+    "No tax key is right, carry on",
+    "You confirm that this invoice is booked without a tax key, so no input VAT is reclaimed."
+    " ARGUS books it with your name and comment kept as the confirmation.",
+)
+
 SAME_PERSON_CARRY_ON = Choice(
     Outcome.ACCEPTED_WITH_COMMENT,
     "Benjamin gives the second approval too",
@@ -157,6 +167,8 @@ _CARRY_ON: dict[ExceptionReason, tuple[Choice, ...]] = {
     ExceptionReason.TRANSFER_TO_REMOVE: (REMOVED_IN_WISE,),
     ExceptionReason.CUSTOMER_QUERY: (ANSWERED,),
     ExceptionReason.BOOKING_ERROR: (FIXED_IN_DATEV,),
+    # A person confirms the blank tax key, or rejects the invoice (#41).
+    ExceptionReason.TAX_KEY_UNCONFIRMED: (NO_TAX_KEY_IS_RIGHT,),
 }
 # Reasons that never close the case from here.
 _NEVER_CLOSE = frozenset({ExceptionReason.PAYMENT_FAILED, ExceptionReason.TRANSFER_TO_REMOVE})

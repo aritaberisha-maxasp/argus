@@ -326,8 +326,23 @@
     cancel.type = "button";
     const actions = el("div", null, "actions");
     actions.append(save, cancel);
+    // A blank tax key is booked only when it is meant (#41, compliance review of PR 190).
+    const noKey = el("input");
+    noKey.type = "checkbox";
+    noKey.id = "f-no-tax-key";
+    const noKeyLabel = el("label", "No tax key on purpose: this invoice has no input VAT to reclaim");
+    noKeyLabel.htmlFor = noKey.id;
+    const noKeyRow = el("p", null, "field tick");
+    noKeyRow.append(noKey, noKeyLabel);
+    const showNoKey = () => {
+      const empty = key.value.trim() === "";
+      noKeyRow.hidden = !empty;
+      if (!empty) noKey.checked = false;
+    };
+    key.addEventListener("input", showNoKey);
+    showNoKey();
     form.append(field("G/L account (four digits)", gl), field("Tax key (leave empty for none)", key),
-      field("Reason (required, at least 3 characters)", reason), result, actions);
+      noKeyRow, field("Reason (required, at least 3 characters)", reason), result, actions);
     open.addEventListener("click", () => { form.hidden = false; open.hidden = true; gl.focus(); });
     cancel.addEventListener("click", () => { form.hidden = true; open.hidden = false; result.textContent = ""; });
     form.addEventListener("submit", async (event) => {
@@ -342,6 +357,7 @@
       try {
         state.view = await call("/approval-requests/" + v.case_id + "/account", {
           request_id: v.request.request_id, gl_account: gl.value, tax_key: key.value, reason: reason.value,
+          no_tax_key: noKey.checked,
         });
         state.done = "The account is changed. Check it, then approve or reject.";
         drawDetail();

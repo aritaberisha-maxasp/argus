@@ -80,6 +80,10 @@ class ExceptionReason(StrEnum):
     # ARGUS cannot pull the transfer back (NF-04): Benjamin removes it in Wise, then ends this
     # as put back in the pool (#47).
     TRANSFER_TO_REMOVE = "transfer_to_remove"
+    # A person left the tax key blank without confirming that the invoice has none. ARGUS does
+    # not book a blank tax key by default: a person confirms it here, or rejects the invoice
+    # (#41, compliance review of PR 190).
+    TAX_KEY_UNCONFIRMED = "tax_key_unconfirmed"
 
 
 class Outcome(StrEnum):

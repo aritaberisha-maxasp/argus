@@ -124,6 +124,8 @@ class AccountForm(BaseModel):
     gl_account: str
     tax_key: str
     reason: str
+    # "No tax key on purpose": needed with a blank tax key (#41).
+    no_tax_key: bool = False
 
 
 class AnswerForm(BaseModel):
@@ -340,7 +342,9 @@ def install_queue_page(
         """Enter the G/L account and tax key of a case ARGUS could not propose them for, and
         let it carry on (#37, PR-04, EX-01)."""
         try:
-            entered = check_entered(chart, form.gl_account, form.tax_key, form.reason)
+            entered = check_entered(
+                chart, form.gl_account, form.tax_key, form.reason, no_tax_key=form.no_tax_key
+            )
         except BadAccount as problem:
             return _json({"problem": str(problem)}, status.HTTP_422_UNPROCESSABLE_ENTITY)
         by = EnteredBy(user.actor, user.name, user.sign_in_address)

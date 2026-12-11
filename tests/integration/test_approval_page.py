@@ -351,6 +351,7 @@ def test_a_blank_tax_key_comes_as_blank_so_the_page_says_no_tax_key(
             "gl_account": "4930",
             "tax_key": "",
             "reason": "Reverse charge, no input VAT here",
+            "no_tax_key": True,
         },
         headers=alice(entra),
     )
@@ -359,6 +360,26 @@ def test_a_blank_tax_key_comes_as_blank_so_the_page_says_no_tax_key(
     script = client.get("/approvals/app.js").text
     assert '"No tax key"' in script
     assert "No input VAT will be booked" in script
+
+
+@pytest.mark.req("PR-04", "BK-02")
+def test_a_blank_tax_key_without_the_tick_is_refused(
+    app: Engine, client: TestClient, entra: FakeEntra, vendor: str
+) -> None:
+    """A blank tax key is booked only when a person said on purpose that there is none (#41)."""
+    case_id = waiting_case(app, vendor)
+    changed = client.post(
+        f"/approval-requests/{case_id}/account",
+        json={
+            "request_id": request_of(client, entra, case_id),
+            "gl_account": "4930",
+            "tax_key": "",
+            "reason": "Forgot the tax key",
+        },
+        headers=alice(entra),
+    )
+    assert changed.status_code == 422, changed.text
+    assert "No tax key on purpose" in changed.text
 
 
 # ----------------------------------------------------------------------- the decision
@@ -610,6 +631,7 @@ def test_a_proposal_changed_since_the_page_showed_it_is_not_approved(
             "gl_account": "4980",
             "tax_key": "",
             "reason": "Changed in a second tab",
+            "no_tax_key": True,
         },
         headers=alice(entra),
     )

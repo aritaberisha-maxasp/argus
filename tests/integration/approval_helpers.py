@@ -233,3 +233,64 @@ def decide(
     moved = move_case(db, case_id, expected=CaseStatus.AWAITING_APPROVAL, to=CaseStatus.APPROVED)
     _restore(db, before)
     return moved
+
+
+BOOKING = Actor.system("datev-booking")
+
+
+def book(db: Connection, case_id: int, reference: str | None = None) -> bool:
+    """Book an approved case the way the booking job does once DATEV confirmed it (#41), for
+    tests that need a case in Booked but are about something else. Since migration 0025 an
+    incoming invoice moves from Approved to Booked only with a booked attempt carrying the same
+    reference. The booking job itself is tested in tests/integration/test_datev_booking.py.
+    Leaves the actor as it was. Returns False when the case is not in Approved, like
+    move_case."""
+    if get_case(db, case_id).status is not CaseStatus.APPROVED:
+        return False
+    before = db.execute(
+        text(
+            "select current_setting('argus.actor', true) as actor,"
+            " current_setting('argus.actor_name', true) as name,"
+            " current_setting('argus.actor_address', true) as address"
+        )
+    ).one()
+    reference = reference or f"DATEV-HELPER-{case_id}"
+    confirm_booking(db, case_id, reference)
+    _as(db, BOOKING)
+    moved = move_case(
+        db, case_id, expected=CaseStatus.APPROVED, to=CaseStatus.BOOKED, datev_booking_ref=reference
+    )
+    _restore(db, before)
+    return moved
+
+
+def confirm_booking(db: Connection, case_id: int, reference: str) -> None:
+    """Record a booked attempt for an approved case as the booking job would, without moving
+    the case. Leaves the actor set to the booking job."""
+    _as(db, BOOKING)
+    attempt: int = db.execute(
+        text(
+            """
+            insert into datev_booking (case_id, proposal_id, decision_id, vendor_account,
+                                       gl_account, tax_key, document_number, document_date,
+                                       net_minor, vat_minor, gross_minor, voucher_link)
+            select c.id, p.id, d.id, c.partner_account, p.gl_account, p.tax_key,
+                   c.document_number, date '2026-11-02', c.gross_minor, 0, c.gross_minor,
+                   'argus-document:sha256:helper'
+            from invoice_case c
+            join lateral (select * from account_proposal
+                          where case_id = c.id and vendor_account = c.partner_account
+                          order by id desc limit 1) p on true
+            join lateral (select * from approval_decision
+                          where case_id = c.id and decision = 'approved'
+                          order by id desc limit 1) d on true
+            where c.id = :id
+            returning id
+            """
+        ),
+        {"id": case_id},
+    ).scalar_one()
+    db.execute(
+        text("update datev_booking set outcome = 'booked', reference = :ref where id = :id"),
+        {"id": attempt, "ref": reference},
+    )
