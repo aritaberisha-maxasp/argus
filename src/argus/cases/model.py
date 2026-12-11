@@ -84,6 +84,10 @@ class ExceptionReason(StrEnum):
     # not book a blank tax key by default: a person confirms it here, or rejects the invoice
     # (#41, compliance review of PR 190).
     TAX_KEY_UNCONFIRMED = "tax_key_unconfirmed"
+    # ARGUS still has no Wise rate for an invoice in another currency one working day after its
+    # first approval, so it cannot check it against EUR 5,000. ARGUS keeps trying and ends this
+    # itself once the rate is stored; a person can only reject the invoice (#211).
+    WISE_RATE_MISSING = "wise_rate_missing"
 
 
 class Outcome(StrEnum):

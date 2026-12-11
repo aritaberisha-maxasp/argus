@@ -43,6 +43,13 @@ approval page, the pass checks the gross amount against EUR 5,000.00:
   pass completes the move to Approved the person decided; the database allows this job, and
   only this one, to do that. If the rate cannot be read, the case waits in Awaiting approval and
   the next sweep tries again. It never counts as below the line.
+- When ARGUS still has no rate one working day after the first approval (#211), the case goes to
+  the exception queue as ``wise_rate_missing``, so finance sees it and it shows in the daily
+  digest. Every sweep keeps trying. Once the rate is read, the same transaction stores it and
+  ends the exception as ``retried``, the case goes back to Awaiting approval and carries on as
+  above. One working day means the same time of day on the next working day (Berlin, with the
+  holidays of :mod:`argus.working_days`): an approval on Friday at 10:00 is flagged from Monday
+  at 10:00.
 - Above the line the pass writes a second approval request to the second approver (Benjamin,
   the ``second_approver`` setting an admin keeps) and the same email and page as the first one
   go out. When nobody is set or he is away, the case goes to the exception queue as
@@ -74,6 +81,7 @@ from argus.cases.model import Actor, CaseKind, CaseStatus, ExceptionReason, Outc
 from argus.cases.store import get_case, move_case, open_exception, resolve_exception, unit_of_work
 from argus.intake.graph import ApprovalMail, GraphApiError, GraphCallRefused, NudgeMail
 from argus.intake.mode import is_live
+from argus.working_days import BERLIN, add_working_days, berlin_date
 
 log = logging.getLogger("argus.intake.approvals")
 
@@ -156,6 +164,8 @@ class ApprovalPass:
     rates_read: int = 0  # Wise rates stored for a first approval in another currency
     rate_waiting: int = 0  # first approvals whose Wise rate could not be read yet
     completed: int = 0  # cases at or below the line moved to Approved after the rate
+    rate_flagged: int = 0  # cases sent to the queue: no Wise rate one working day on (#211)
+    rate_unflagged: int = 0  # of those, cases ARGUS took back out once it had the rate
     second_requested: int = 0  # second requests written
     second_queued: int = 0  # cases sent to the queue: no second approver, or the same person
 
@@ -215,7 +225,7 @@ def request_approvals(
     _look_again(engine, approvals, only, result)
     approval_reminders.renew_waiting(engine, approvals, only, result)
     _move_checked(engine, approvals, only, result)
-    _read_rates(engine, approvals, only, result)
+    _read_rates(engine, approvals, only, result, now or approval_reminders.utc_now)
     _second_requests(engine, approvals, only, result)
     _send_unsent(engine, approvals, only, result)
     approval_reminders.send_nudges(
@@ -368,14 +378,21 @@ def _move_one(db: Connection, approvals: Approvals, case_id: int, result: Approv
 # ------------------------------------------------------- the line at EUR 5,000 (#39, AP-09)
 
 # First approvals of cases that still wait, in another currency than EUR, with no amount yet.
+# A case that went to the queue because the rate did not come is still tried (#211).
 _NO_AMOUNT = """
-    select d.id as decision_id, d.case_id, d.decided_at, upper(btrim(c.currency)) as currency
+    select d.id as decision_id, d.case_id, d.decided_at, upper(btrim(c.currency)) as currency,
+           e.id as flagged
     from invoice_case c
     join lateral (
       select * from approval_request where case_id = c.id order by id desc limit 1
     ) q on true
     join approval_decision d on d.request_id = q.id and d.decision = 'approved'
-    where c.status = 'awaiting_approval' and q.step = 'first'
+    left join exception_item e on e.case_id = c.id and e.resolved_at is null
+      and e.reason::text = 'wise_rate_missing'
+    where (c.status = 'awaiting_approval'
+           or (c.status = 'exception' and c.resume_status = 'awaiting_approval'
+               and e.id is not null))
+      and q.step = 'first'
       and not exists (select 1 from approval_amount m where m.decision_id = d.id)
       and (cast(:only as bigint[]) is null or c.id = any(cast(:only as bigint[])))
     order by d.id
@@ -420,8 +437,19 @@ def _rate_of(
     return rate, at
 
 
+def rate_missing_from(decided_at: datetime) -> datetime:
+    """When a first approval still without a Wise rate goes to the exception queue (#211): one
+    working day after it, at the same time of day in Berlin."""
+    local = decided_at.astimezone(BERLIN)
+    return datetime.combine(add_working_days(decided_at, 1), local.time(), tzinfo=BERLIN)
+
+
 def _read_rates(
-    engine: Engine, approvals: Approvals, only: list[int] | None, result: ApprovalPass
+    engine: Engine,
+    approvals: Approvals,
+    only: list[int] | None,
+    result: ApprovalPass,
+    now: Callable[[], datetime],
 ) -> None:
     with engine.connect() as connection:
         rows = connection.execute(text(_NO_AMOUNT), {"only": only}).all()
@@ -434,6 +462,7 @@ def _read_rates(
         if approvals.rates is None:
             log.info("Case %s waits for the Wise rate, Wise is not set", case_id)
             result.rate_waiting += 1
+            _flag_if_due(engine, row, now(), result)
             continue
         try:
             answer = approvals.rates.get_rate(row.currency, "EUR", at=wise_time(decided_at))
@@ -443,6 +472,7 @@ def _read_rates(
             log.exception("Wise rate for case %s not read, next sweep retries", case_id)
             result.rate_waiting += 1
             result.failed += 1
+            _flag_if_due(engine, row, now(), result)
             continue
         try:
             with unit_of_work(engine, APPROVAL_ACTOR) as db:
@@ -451,6 +481,83 @@ def _read_rates(
             log.exception("Wise rate for case %s not stored, next sweep retries", case_id)
             result.rate_waiting += 1
             result.failed += 1
+            _flag_if_due(engine, row, now(), result)
+    _complete_held(engine, only, result)
+
+
+# First approvals at or below the line whose Wise rate is stored, but whose case could not move
+# on when it was: another exception still held it after wise_rate_missing ended (code review of
+# PR 227). Once nothing holds it, the pass completes the approval the person gave.
+_HELD_BELOW_LINE = """
+    select c.id as case_id
+    from invoice_case c
+    join lateral (
+      select * from approval_request where case_id = c.id order by id desc limit 1
+    ) q on true
+    join approval_decision d on d.request_id = q.id and d.decision = 'approved'
+    join approval_amount m on m.decision_id = d.id and m.source = 'wise' and not m.above_line
+    where c.status = 'awaiting_approval' and q.step = 'first'
+      and not exists (select 1 from exception_item e
+                      where e.case_id = c.id and e.resolved_at is null)
+      and (cast(:only as bigint[]) is null or c.id = any(cast(:only as bigint[])))
+    order by c.id
+"""
+
+
+def _complete_held(engine: Engine, only: list[int] | None, result: ApprovalPass) -> None:
+    with engine.connect() as connection:
+        work = [row.case_id for row in connection.execute(text(_HELD_BELOW_LINE), {"only": only})]
+    for case_id in work:
+        try:
+            with unit_of_work(engine, APPROVAL_ACTOR) as db:
+                db.execute(
+                    text("select id from invoice_case where id = :id for update"), {"id": case_id}
+                )
+                if get_case(db, case_id).status is not CaseStatus.AWAITING_APPROVAL:
+                    continue  # moved on since the work was listed
+                move_case(
+                    db, case_id, expected=CaseStatus.AWAITING_APPROVAL, to=CaseStatus.APPROVED
+                )
+                result.completed += 1
+        except Exception:
+            log.exception("Approval of case %s not completed, next sweep retries", case_id)
+            result.failed += 1
+
+
+def _flag_if_due(engine: Engine, row: Any, at: datetime, result: ApprovalPass) -> None:
+    """Send a case to the exception queue once its rate is one working day late (#211). At
+    most one such exception is open per case; the database refuses a second."""
+    if row.flagged is not None or at < rate_missing_from(row.decided_at):
+        return
+    case_id: int = row.case_id
+    try:
+        with unit_of_work(engine, APPROVAL_ACTOR) as db:
+            db.execute(
+                text("select id from invoice_case where id = :id for update"), {"id": case_id}
+            )
+            if get_case(db, case_id).status is not CaseStatus.AWAITING_APPROVAL:
+                return  # moved on since the work was listed
+            day = berlin_date(row.decided_at).strftime("%d.%m.%Y")
+            open_exception(
+                db,
+                ExceptionReason.WISE_RATE_MISSING,
+                (
+                    f"ARGUS could not read the Wise rate for this invoice in {row.currency}"
+                    f" since the first approval on {day}. Without it ARGUS cannot check the"
+                    " invoice against EUR 5,000. ARGUS keeps trying on every sweep and carries on"
+                    " by itself once it has the rate. If this stays, ask the admin to check the"
+                    " Wise connection, or reject the invoice."
+                ),
+                case_id=case_id,
+                facts={
+                    "currency": row.currency,
+                    "first_approval_on": berlin_date(row.decided_at).isoformat(),
+                },
+            )
+        result.rate_flagged += 1
+    except Exception:
+        log.exception("Missing Wise rate for case %s not queued, next sweep retries", case_id)
+        result.failed += 1
 
 
 def _store_rate(
@@ -462,7 +569,20 @@ def _store_rate(
     result: ApprovalPass,
 ) -> None:
     db.execute(text("select id from invoice_case where id = :id for update"), {"id": case_id})
-    if get_case(db, case_id).status is not CaseStatus.AWAITING_APPROVAL:
+    case = get_case(db, case_id)
+    flagged: int | None = db.execute(
+        text(
+            "select id from exception_item where case_id = :id and resolved_at is null"
+            " and reason::text = 'wise_rate_missing' for update"
+        ),
+        {"id": case_id},
+    ).scalar()
+    waiting = case.status is CaseStatus.AWAITING_APPROVAL or (
+        case.status is CaseStatus.EXCEPTION
+        and case.resume_status is CaseStatus.AWAITING_APPROVAL
+        and flagged is not None
+    )
+    if not waiting:
         return  # moved on since the work was listed
     above: bool = db.execute(
         text(
@@ -472,6 +592,18 @@ def _store_rate(
         {"decision": decision_id, "rate": rate, "at": at},
     ).scalar_one()
     result.rates_read += 1
+    if flagged is not None:
+        # The rate came after all: ARGUS ends its own exception (#211, migration 0026), and the
+        # case goes back to Awaiting approval unless something else holds it.
+        resolve_exception(
+            db,
+            flagged,
+            Outcome.RETRIED,
+            resolution="ARGUS read the Wise rate of the first approval and carried on.",
+        )
+        result.rate_unflagged += 1
+        if get_case(db, case_id).status is not CaseStatus.AWAITING_APPROVAL:
+            return
     if not above:
         # The person approved; at or below the line that settles it (AP-09). The database lets
         # this job, and no other, complete the move (migration 0023).
