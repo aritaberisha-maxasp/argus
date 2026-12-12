@@ -136,8 +136,9 @@ class RunSummary:
             "",
             f"this is what ARGUS is about to hand over to Wise for the payment run planned"
             f" {self.planned_on:%d.%m.%Y} (hand over {self.handover_on:%d.%m.%Y}).",
-            "To keep an invoice back, hold it in ARGUS before the hand over. IBANs show only"
-            " their last four characters.",
+            "To keep an invoice back, hold it in ARGUS before the hand over. The vendor's other"
+            " invoices in the run then wait for the next run too. IBANs show only their last"
+            " four characters.",
             "",
             "TRANSFERS",
         ]
