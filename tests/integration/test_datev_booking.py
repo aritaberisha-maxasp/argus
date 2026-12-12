@@ -10,7 +10,7 @@ import itertools
 import json
 import uuid
 from collections.abc import Iterator
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -60,6 +60,7 @@ from argus.invoices_page.resolve import NO_TAX_KEY_IS_RIGHT, choices_for
 from argus.invoices_page.trail import case_trail
 from argus.payments.run import BuiltRun, build_due_run
 from argus.payments.run_calendar import PaymentRunDate, runs_in_month
+from argus.working_days import BERLIN, add_working_days
 from tests.integration.approval_helpers import decide, send_for_approval
 from tests.integration.conftest import set_mode
 from tests.integration.test_queue_page import received_email
@@ -552,31 +553,6 @@ def test_the_account_cannot_change_after_approval(app: Engine, vendor: str, stor
             EnteredBy(BENJAMIN, "Benjamin Test"),
             Chart.SKR03,
         )
-
-
-@pytest.mark.req("BK-04", "BK-05")
-def test_invoices_and_credit_notes_in_other_currencies_wait_until_44(
-    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
-) -> None:
-    usd = approved_case(app, vendor, store, currency="USD")
-    gbp_credit = approved_case(
-        app,
-        vendor,
-        store,
-        kind=CaseKind.INCOMING_CREDIT_NOTE,
-        currency="GBP",
-        gross=-11900,
-        net="-100.00",
-        vat="-19.00",
-    )
-
-    done = book_approved(app, datev, cases=[usd, gbp_credit], live=always_live)
-
-    assert (done.waiting, done.booked, done.stopped, done.failed) == (2, 0, 0, 0)
-    assert bookings(fake) == []
-    assert case_of(app, usd).status is CaseStatus.APPROVED
-    assert case_of(app, gbp_credit).status is CaseStatus.APPROVED
-    assert attempts(app, gbp_credit) == []
 
 
 def test_nothing_is_sent_in_shadow_mode(
@@ -1558,3 +1534,411 @@ def test_a_booked_credit_note_with_no_invoice_of_its_vendor_in_the_run_stays_in_
             text("select count(*) from payment_run_item where case_id = :id"), {"id": note}
         ).scalar_one()
     assert paid == 0
+
+
+# -------------------------------------------------------------- another currency (#44)
+
+
+class Rates:
+    """A made up Wise: EUR for one unit of each currency, with the time asked (Wise answers with
+    the rate of that minute), or a failure, as when Wise is down or does not know a currency."""
+
+    def __init__(self, per_unit: dict[str, str] | None = None, *, fail: bool = False) -> None:
+        self.per_unit = per_unit or {}
+        self.fail = fail
+        self.asked: list[tuple[str, str, str | None]] = []
+
+    def get_rate(self, source: str, target: str, at: str | None = None) -> dict[str, Any]:
+        self.asked.append((source, target, at))
+        if self.fail or source not in self.per_unit:
+            raise RuntimeError("Wise gave no rate")
+        return {
+            "rate": float(self.per_unit[source]),
+            "source": source,
+            "target": target,
+            "time": f"{at}+0000",
+        }
+
+
+def usd_case(app: Engine, vendor: str, store: Any, **kw: Any) -> int:
+    return approved_case(app, vendor, store, currency="USD", **kw)
+
+
+def approval_amounts(app: Engine, case_id: int) -> list[tuple[Any, ...]]:
+    with app.connect() as connection:
+        return [
+            tuple(r)
+            for r in connection.execute(
+                text(
+                    "select m.decision_id, m.rate, m.rate_time from approval_amount m"
+                    " join approval_decision d on d.id = m.decision_id where d.case_id = :id"
+                    " order by m.decision_id"
+                ),
+                {"id": case_id},
+            )
+        ]
+
+
+def a_day_later(app: Engine, case_id: int) -> datetime:
+    """Two working days after the case became Approved: past the day the rate may be late."""
+    with app.connect() as connection:
+        approved_at: datetime = connection.execute(
+            text(
+                "select max(occurred_at) from audit_event where case_id = :id"
+                " and event_type = 'status_changed' and to_status = 'approved'"
+            ),
+            {"id": case_id},
+        ).scalar_one()
+    return datetime.combine(
+        add_working_days(approved_at, 2), approved_at.astimezone(BERLIN).time(), tzinfo=BERLIN
+    )
+
+
+@pytest.mark.req("BK-04", "AR-05")
+def test_an_invoice_in_usd_is_booked_in_eur_at_the_wise_rate_of_now(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    case_id = usd_case(app, vendor, store)
+    approved_at = approval_amounts(app, case_id)
+    rates = Rates({"USD": "0.92"})
+    before = datetime.now(UTC)
+
+    done = book_approved(app, datev, cases=[case_id], live=always_live, rates=rates)
+
+    assert (done.booked, done.waiting, done.failed) == (1, 0, 0)
+    [(source, target, at)] = rates.asked
+    assert (source, target) == ("USD", "EUR")
+    assert at is not None and datetime.fromisoformat(f"{at}+00:00") >= before.replace(microsecond=0)
+    [record] = bookings(fake)
+    assert (record["net_amount"], record["tax_amount"], record["amount"]) == (
+        "92.00",
+        "17.48",
+        "109.48",
+    )
+    assert record["debit_credit_identifier"] == "H"
+    [attempt] = attempts(app, case_id)
+    assert (attempt.net_minor, attempt.vat_minor, attempt.gross_minor) == (9200, 1748, 10948)
+    assert (
+        attempt.original_currency,
+        attempt.original_net_minor,
+        attempt.original_vat_minor,
+        attempt.original_gross_minor,
+        attempt.wise_rate,
+    ) == ("USD", 10000, 1900, 11900, Decimal("0.92"))
+    assert attempt.wise_rate_time >= before.replace(microsecond=0)
+    assert case_of(app, case_id).status is CaseStatus.BOOKED
+    # The trail shows the conversion; the approval amount of #39 is untouched.
+    sent = events(app, case_id)[0][1]
+    assert (sent["original_currency"], sent["original_gross_minor"], sent["wise_rate"]) == (
+        "USD",
+        11900,
+        0.92,
+    )
+    with app.connect() as connection:
+        trail = case_trail(connection, case_id)
+    assert trail is not None
+    steps = [step.what for step in trail.steps]
+    assert any("EUR 109.48 converted from USD 119.00 at the Wise rate 0.92" in t for t in steps)
+    assert approval_amounts(app, case_id) == approved_at
+    assert approved_at and approved_at[0][1] == Decimal("1.10")
+
+
+@pytest.mark.req("BK-04")
+def test_amounts_rounding_down_and_up_are_booked_as_the_database_converts_them(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    down = usd_case(app, vendor, store, gross=12345, net="103.74", vat="19.71")
+    up = approved_case(app, vendor, store, currency="GBP", gross=10050, net="84.45", vat="16.05")
+
+    done = book_approved(
+        app,
+        datev,
+        cases=[down, up],
+        live=always_live,
+        rates=Rates({"USD": "0.8333", "GBP": "1.1115"}),
+    )
+
+    assert (done.booked, done.failed) == (2, 0)
+    [first] = attempts(app, down)
+    [second] = attempts(app, up)
+    # 12345 * 0.8333 = 10287.0885 and 1971 * 0.8333 = 1642.4343: both down.
+    assert (first.gross_minor, first.vat_minor, first.net_minor) == (10287, 1642, 8645)
+    # 10050 * 1.1115 = 11170.575 and 1605 * 1.1115 = 1783.9575: both up.
+    assert (second.gross_minor, second.vat_minor, second.net_minor) == (11171, 1784, 9387)
+    assert [r["amount"] for r in bookings(fake)] == ["102.87", "111.71"]
+
+
+def _converted_attempt(
+    db: Connection, case_id: int, *, gross: int, vat: int, rate: str, hours_ago: int = 0
+) -> None:
+    """Start an attempt for a USD case of 119.00 as the job would, with the given EUR amounts."""
+    db.execute(
+        text(
+            """
+            insert into datev_booking (case_id, proposal_id, decision_id, vendor_account,
+                                       gl_account, tax_key, document_number, document_date,
+                                       net_minor, vat_minor, gross_minor, due_date, voucher_link,
+                                       original_currency, original_net_minor,
+                                       original_vat_minor, original_gross_minor, wise_rate,
+                                       wise_rate_time)
+            select c.id, p.id, d.id, c.partner_account, p.gl_account, p.tax_key,
+                   c.document_number, date '2026-11-02', :gross - :vat, :vat, :gross,
+                   date '2026-12-02', 'argus-document:sha256:test',
+                   'USD', 10000, 1900, c.gross_minor, cast(:rate as numeric),
+                   now() - make_interval(hours => :hours_ago)
+            from invoice_case c
+            join lateral (select * from account_proposal where case_id = c.id
+                          order by id desc limit 1) p on true
+            join lateral (select * from approval_decision where case_id = c.id
+                          and decision = 'approved' order by id desc limit 1) d on true
+            where c.id = :id
+            """
+        ),
+        {"id": case_id, "gross": gross, "vat": vat, "rate": rate, "hours_ago": hours_ago},
+    )
+
+
+@pytest.mark.req("BK-04", "NF-01")
+def test_the_database_refuses_a_conversion_that_breaks_the_rules(
+    app: Engine, vendor: str, store: Any
+) -> None:
+    usd = usd_case(app, vendor, store)
+    eur = approved_case(app, vendor, store)
+    wrong: list[tuple[int, dict[str, Any], str]] = [
+        # One cent off the rounded gross or VAT.
+        (usd, {"gross": 10947, "vat": 1748, "rate": "0.92"}, "datev_booking_converted"),
+        (usd, {"gross": 10948, "vat": 1747, "rate": "0.92"}, "datev_booking_converted"),
+        # A rate from yesterday, as at the first approval, is no rate of the booking.
+        (
+            usd,
+            {"gross": 10948, "vat": 1748, "rate": "0.92", "hours_ago": 2},
+            "time of booking",
+        ),
+        # A case in EUR is booked as it is.
+        (eur, {"gross": 10948, "vat": 1748, "rate": "0.92"}, "without a conversion"),
+    ]
+    for case_id, values, words in wrong:
+        with pytest.raises(CaseRuleBroken, match=words), unit_of_work(app, BOOKING_ACTOR) as db:
+            _converted_attempt(db, case_id, **values)
+    # And a case in another currency never without one.
+    with (
+        pytest.raises(CaseRuleBroken, match="converted from USD"),
+        unit_of_work(app, BOOKING_ACTOR) as db,
+    ):
+        _open_attempt(db, usd)
+    with unit_of_work(app, BOOKING_ACTOR) as db:
+        _converted_attempt(db, usd, gross=10948, vat=1748, rate="0.92")
+
+
+class LosesTheAnswerAndCannotLook(LosesTheAnswer):
+    """DATEV books it, the answer gets lost, and DATEV cannot be asked right after either."""
+
+    def list_postings(self, account: int, start: date, end: date) -> list[Posting]:
+        if self.sent:
+            raise DatevUnavailable("DATEV is busy")
+        return self.real.list_postings(account, start, end)
+
+
+@pytest.mark.req("BK-04", "IN-10")
+def test_after_a_lost_answer_the_stored_eur_amount_is_looked_up_not_a_new_rate(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    case_id = usd_case(app, vendor, store)
+    losing = LosesTheAnswerAndCannotLook(datev, booked=True)
+    first = book_approved(
+        app, losing, cases=[case_id], live=always_live, rates=Rates({"USD": "0.92"})
+    )
+    assert (first.booked, first.failed) == (0, 1)
+    [open_attempt] = attempts(app, case_id)
+    assert open_attempt.outcome is None
+
+    newer = Rates({"USD": "0.95"})
+    second = book_approved(app, datev, cases=[case_id], live=always_live, rates=newer)
+
+    assert (second.booked, second.found_by_lookup) == (1, 1)
+    assert newer.asked == []  # an open attempt is looked up, never converted again
+    assert len(bookings(fake)) == 1
+    [attempt] = attempts(app, case_id)
+    assert (attempt.outcome, attempt.found_by_lookup, attempt.gross_minor) == (
+        "booked",
+        True,
+        10948,
+    )
+    assert case_of(app, case_id).status is CaseStatus.BOOKED
+
+
+@pytest.mark.req("BK-04", "IN-10")
+def test_a_usd_invoice_booked_by_hand_at_the_same_eur_amount_is_found_before_sending(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    case_id = usd_case(app, vendor, store)
+    datev.submit_booking(
+        Booking(
+            case_id=str(case_id),
+            account=int(vendor),
+            contra_account=4930,
+            tax_key="9",
+            document_date=date(2026, 11, 2),
+            document_number=number_of(app, case_id),
+            net=Decimal("92.00"),
+            vat=Decimal("17.48"),
+            gross=Decimal("109.48"),
+            voucher_link="argus-document:sha256:test",
+        )
+    )
+
+    done = book_approved(
+        app, datev, cases=[case_id], live=always_live, rates=Rates({"USD": "0.92"})
+    )
+
+    assert (done.booked, done.found_before_sending) == (1, 1)
+    assert len(bookings(fake)) == 1
+    [attempt] = attempts(app, case_id)
+    assert (attempt.found_before_sending, attempt.original_gross_minor) == (True, 11900)
+    [(kind, details)] = events(app, case_id)
+    assert (kind, details["original_currency"]) == ("booked_in_datev", "USD")
+
+
+@pytest.mark.req("BK-04", "EX-01", "EX-03")
+def test_without_a_wise_rate_nothing_is_sent_and_after_a_working_day_a_person_sees_it(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    case_id = usd_case(app, vendor, store)
+    down = Rates(fail=True)
+
+    soon = book_approved(app, datev, cases=[case_id], live=always_live, rates=down)
+    no_wise = book_approved(app, datev, cases=[case_id], live=always_live)
+
+    assert (soon.waiting, soon.booked, soon.rate_flagged, soon.failed) == (1, 0, 0, 0)
+    assert (no_wise.waiting, no_wise.rate_flagged) == (1, 0)
+    assert case_of(app, case_id).status is CaseStatus.APPROVED
+    assert attempts(app, case_id) == []
+
+    later = a_day_later(app, case_id)
+    flagged = book_approved(
+        app, datev, cases=[case_id], live=always_live, rates=down, now=lambda: later
+    )
+    again = book_approved(
+        app, datev, cases=[case_id], live=always_live, rates=down, now=lambda: later
+    )
+
+    assert (flagged.waiting, flagged.rate_flagged) == (1, 1)
+    assert (again.waiting, again.rate_flagged, again.failed) == (1, 0, 0)
+    found = open_exception_of(app, case_id)
+    assert found.reason is ExceptionReason.WISE_RATE_MISSING
+    assert "could not read the Wise rate for this invoice in USD" in found.detail
+    assert "books it by itself once it has the rate" in found.detail
+    assert set(facts_of(app, found.id)) == {"currency", "approved_on"}
+    assert case_of(app, case_id).status is CaseStatus.EXCEPTION
+    assert bookings(fake) == []
+    # A person can only reject it: carrying on would not bring the rate (#211).
+    assert [
+        c.outcome
+        for c in choices_for(found.reason, CaseKind.INCOMING_INVOICE, CaseStatus.APPROVED, 0)
+    ] == [Outcome.REJECTED]
+
+    back = book_approved(
+        app, datev, cases=[case_id], live=always_live, rates=Rates({"USD": "0.92"})
+    )
+
+    assert (back.rate_unflagged, back.booked, back.failed) == (1, 1, 0)
+    assert not [x for x in list_exceptions(app) if x.case_id == case_id]
+    assert case_of(app, case_id).status is CaseStatus.BOOKED
+    [record] = bookings(fake)
+    assert record["amount"] == "109.48"
+
+
+@pytest.mark.req("BK-04", "EX-01")
+def test_a_missing_rate_exception_waits_for_a_rate_and_another_exception(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    """Only ARGUS's own exception ends when the rate comes; a second one still holds the case."""
+    case_id = usd_case(app, vendor, store)
+    later = a_day_later(app, case_id)
+    book_approved(
+        app, datev, cases=[case_id], live=always_live, rates=Rates(fail=True), now=lambda: later
+    )
+    with unit_of_work(app, BENJAMIN) as db:
+        other = open_exception(
+            db, ExceptionReason.BOOKING_ERROR, "Held for a test", case_id=case_id
+        )
+
+    back = book_approved(
+        app, datev, cases=[case_id], live=always_live, rates=Rates({"USD": "0.92"})
+    )
+
+    assert (back.rate_unflagged, back.booked) == (1, 0)
+    assert bookings(fake) == []
+    assert open_exception_of(app, case_id).id == other
+    assert case_of(app, case_id).status is CaseStatus.EXCEPTION
+
+
+@pytest.mark.req("EX-01", "NF-01")
+def test_only_argus_opens_and_ends_a_missing_rate_exception_for_booking(
+    app: Engine, vendor: str, store: Any
+) -> None:
+    eur = approved_case(app, vendor, store)
+    with pytest.raises(CaseRuleBroken), unit_of_work(app, BOOKING_ACTOR) as db:
+        open_exception(db, ExceptionReason.WISE_RATE_MISSING, "No rate", case_id=eur)
+    usd = usd_case(app, vendor, store)
+    for actor in (BENJAMIN, INTAKE):
+        with pytest.raises(CaseRuleBroken), unit_of_work(app, actor) as db:
+            open_exception(db, ExceptionReason.WISE_RATE_MISSING, "No rate", case_id=usd)
+    with unit_of_work(app, BOOKING_ACTOR) as db:
+        exception_id = open_exception(db, ExceptionReason.WISE_RATE_MISSING, "No rate", case_id=usd)
+    # The approval job ends only its own kind, a case waiting for approval.
+    with (
+        pytest.raises(CaseRuleBroken, match="only once the Wise rate is stored"),
+        unit_of_work(app, Actor.system("approval-request")) as db,
+    ):
+        resolve_exception(db, exception_id, Outcome.RETRIED, resolution="Rate read")
+    with pytest.raises(CaseRuleBroken), unit_of_work(app, BENJAMIN) as db:
+        resolve_exception(db, exception_id, Outcome.RETRIED, resolution="Wise works again")
+    with unit_of_work(app, BOOKING_ACTOR) as db:
+        resolve_exception(db, exception_id, Outcome.RETRIED, resolution="Rate read")
+    assert case_of(app, usd).status is CaseStatus.APPROVED
+
+
+@pytest.mark.req("BK-04", "BK-05")
+def test_a_credit_note_in_usd_is_booked_in_eur_as_a_credit_note(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    case_id = credit_note(app, vendor, store, currency="USD")
+
+    done = book_approved(
+        app, datev, cases=[case_id], live=always_live, rates=Rates({"USD": "0.92"})
+    )
+
+    assert (done.booked, done.failed) == (1, 0)
+    [record] = bookings(fake)
+    assert (record["net_amount"], record["tax_amount"], record["amount"]) == (
+        "92.00",
+        "17.48",
+        "109.48",
+    )
+    assert record["debit_credit_identifier"] == "S"
+    [attempt] = attempts(app, case_id)
+    assert (attempt.gross_minor, attempt.vat_minor, attempt.net_minor) == (-10948, -1748, -9200)
+    assert (attempt.original_gross_minor, attempt.original_vat_minor) == (-11900, -1900)
+    assert case_of(app, case_id).status is CaseStatus.BOOKED
+
+
+@pytest.mark.req("BK-04")
+def test_shadow_mode_reads_no_rate_and_sends_nothing(
+    app: Engine,
+    owner: Engine,
+    fake: TestClient,
+    datev: DatevConnectGateway,
+    vendor: str,
+    store: Any,
+) -> None:
+    case_id = usd_case(app, vendor, store)
+    set_mode(owner, IntakeMode.SHADOW)
+    rates = Rates({"USD": "0.92"})
+
+    book_approved(app, datev, cases=[case_id], rates=rates)  # the database says shadow
+
+    assert rates.asked == []
+    assert bookings(fake) == []
+    assert attempts(app, case_id) == []
+    assert case_of(app, case_id).status is CaseStatus.APPROVED
