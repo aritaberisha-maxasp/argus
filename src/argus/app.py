@@ -52,6 +52,8 @@ from argus.invoices_page.web import install_invoices_page
 from argus.mailbox_page.web import MAILBOX_PAGE_CALLS, install_mailbox_page
 from argus.queue_page.web import PAGE_PATHS, install_queue_page
 from argus.secrets import EnvironmentSecretStore
+from argus.vouchers.web import PAGE_PATHS as VOUCHER_PAGE_PATHS
+from argus.vouchers.web import install_voucher_page
 
 log = logging.getLogger(__name__)
 
@@ -138,12 +140,13 @@ FinanceOrAdmin = Annotated[SignedInUser, Depends(require_role(Role.FINANCE, Role
 # fixed files for everyone and fetch their data with the person's token (#126). Every other
 # route needs sign in, and a test walks all routes to make sure (#23).
 # The approval page (#38) too: the email links to /approvals/<case ID>, which is the same fixed
-# file for every case number.
+# file for every case number. So is the voucher page (#42), which a DATEV booking links to.
 PUBLIC_PATHS = (
     frozenset({"/health", "/health/database"})
     | PAGE_PATHS
     | INVOICES_PAGE_PATHS
     | APPROVALS_PAGE_PATHS
+    | VOUCHER_PAGE_PATHS
 )
 
 
@@ -195,6 +198,7 @@ def create_app(
     install_invoices_page(app, engine)
     install_approvals_page(app, engine, documents, chart_from_env(os.environ))
     install_approver_routes(app, engine)
+    install_voucher_page(app, engine, documents, approvers)
     # The fake mailbox page exists in demo mode only; otherwise its routes answer 404 (#135).
     if connections.demo:
         install_mailbox_page(
