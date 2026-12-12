@@ -284,7 +284,7 @@ def no_iban_text(group: WithoutIban, planned_on: date) -> str:
 # Open runs whose live transfers do not match their open items. The SQL text is fixed.
 _OUT_OF_SYNC = """
     select r.id from payment_run r
-    where r.handed_over_at is null
+    where r.handed_over_at is null and r.released_at is null
       and (exists (select 1 from payment_run_item i
                    where i.run_id = r.id and i.removed_at is null
                      and not exists (select 1 from payment_transfer_case l
@@ -372,7 +372,10 @@ def sync_run(
     :data:`RUN_ACTOR`. ``vendors`` was read from DATEV before the unit of work started."""
     db.execute(text("select pg_advisory_xact_lock(hashtext('argus_payment_run'))"))
     planned_on = db.execute(
-        text("select planned_on from payment_run where id = :id and handed_over_at is null"),
+        text(
+            "select planned_on from payment_run"
+            " where id = :id and handed_over_at is null and released_at is null"
+        ),
         {"id": run_id},
     ).scalar_one_or_none()
     if planned_on is None:

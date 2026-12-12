@@ -91,6 +91,8 @@ EVENT_TEXT: dict[str, str] = {
     "payment_stop_notice_sent": "ARGUS emailed Benjamin to remove the transfer in Wise",
     "payment_transfer_prepared": "ARGUS prepared the transfer for the invoice",
     "payment_transfer_withdrawn": "ARGUS withdrew the prepared transfer for the invoice",
+    # The hand over to Wise (#50): the transfer is in a batch in Wise, unfunded.
+    "wise_transfer_added": "ARGUS added the transfer for the invoice to a batch in Wise, unfunded",
     "payment_stop_notice_not_sent": (
         "ARGUS did not email Benjamin to remove the transfer in Wise (shadow mode)"
     ),
@@ -278,6 +280,7 @@ REMOVED_TEXT = {
     "payment_hold": "held back, back in the pool",
     "direct_debit": "paid by direct debit, back in the pool",
     "back_to_pool": "back in the pool",
+    "run_released": "the run was not handed over on its day, back in the pool",
     "no_iban": "DATEV gave no IBAN for the vendor, see the exception",
     "credit_exceeds_invoices": (
         "the vendor's credit notes are not smaller than its invoices, so nothing was paid;"

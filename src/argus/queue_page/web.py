@@ -67,6 +67,8 @@ from argus.intake.corrections import (
     NotCorrectable,
     correct_flagged_values,
 )
+from argus.queue_page.run_endings import MAX_COMMENT as RUN_COMMENT_MAX
+from argus.queue_page.run_endings import BadComment, NotARunException, end_run_exception
 from argus.queue_page.views import (
     ExceptionDetail,
     QueueRow,
@@ -134,6 +136,13 @@ class AnswerForm(BaseModel):
     choice: Literal["answer", "reject"]
     # Longer than the stored limit, so a long text gets the plain sentence, not a 422 list.
     text: Annotated[str, Field(max_length=ANSWER_MAX * 4)]
+
+
+class RunCheckedForm(BaseModel):
+    """The comment of a person who checked a payment run exception (#50)."""
+
+    # Longer than the stored limit, so a long text gets the plain sentence, not a 422 list.
+    comment: Annotated[str, Field(max_length=RUN_COMMENT_MAX * 4)]
 
 
 OTHER_OPEN = (
@@ -422,6 +431,43 @@ def install_queue_page(
                 "sent_to": done.recipient_name,
             }
         )
+
+    @app.post("/exceptions/{exception_id}/run-checked")
+    def end_run_exception_route(
+        exception_id: int, form: RunCheckedForm, user: QueueReader
+    ) -> Response:
+        """End a payment run exception as checked, with a comment (#50, review of PR 236).
+        Payments are Benjamin's: only finance ends one, like a hold (#47). An admin sees the
+        exception and gets a plain sentence instead."""
+        if Role.FINANCE not in user.roles:
+            return _json(
+                {"problem": "Only finance can close a payment run exception."},
+                status.HTTP_409_CONFLICT,
+            )
+        try:
+            with unit_of_work(engine(), user.actor) as db:
+                done = end_run_exception(db, exception_id, form.comment)
+        except BadComment as problem:
+            return _json({"problem": str(problem)}, status.HTTP_422_UNPROCESSABLE_ENTITY)
+        except NotARunException:
+            raise HTTPException(
+                status.HTTP_404_NOT_FOUND, "no open payment run exception"
+            ) from None
+        except CaseRuleBroken as refusal:
+            log.warning(
+                "user %s: ending run exception %s refused (%s)",
+                user.object_id,
+                exception_id,
+                type(refusal).__name__,
+            )
+            return _json({"problem": f"ARGUS refused it: {refusal}."}, status.HTTP_409_CONFLICT)
+        log.info(
+            "user %s ended payment run exception %s of run %s as checked",
+            user.object_id,
+            exception_id,
+            done.run_id,
+        )
+        return _json({"exception_id": done.exception_id, "run_id": done.run_id})
 
     @app.get("/exceptions/{exception_id}/files/{document_id}")
     def download_file(exception_id: int, document_id: int, user: QueueReader) -> Response:
