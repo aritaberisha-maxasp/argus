@@ -28,10 +28,10 @@ hand over is #50, the summary to Benjamin #49.
   transfer never stays live.
 - **Leaving the run**: ``payment_run_leave`` lets the job take a case out of its run and back
   to Booked, with why (``payment_run_back_to_pool`` of 0027 now takes that why from the
-  function, and still says ``back_to_pool`` otherwise): ``no_iban`` (DATEV holds no IBAN for the vendor, or could not say right
-  now) or ``credit_exceeds_invoices``. For ``no_iban`` the job then opens the new exception
-  reason ``vendor_iban_missing`` on the case; once a person ends it, the case is back in the
-  pool for the next run.
+  function, and still says ``back_to_pool`` otherwise): ``no_iban`` (DATEV holds no IBAN
+  for the vendor, or could not say right now) or ``credit_exceeds_invoices``. For
+  ``no_iban`` the job then opens the new exception reason ``vendor_iban_missing`` on the
+  case; once a person ends it, the case is back in the pool for the next run.
 - **The audit log**: ``payment_transfer_prepared`` and ``payment_transfer_withdrawn`` for each
   case of the transfer, and ``payment_run_noted`` for a note, all written by the database only.
   They hold IDs, amounts, the currency and the last four characters of the IBAN, no name.
