@@ -56,7 +56,7 @@ def no_run_left_open(owner: Engine) -> Iterator[None]:
     later tests. Afterwards the owner marks the runs of this test handed over, with the
     triggers off for this one statement: clean up only, nothing of the rules is tested here."""
     with owner.connect() as db:
-        before = db.execute(text("select coalesce(max(id), 0) from payment_run")).scalar_one()
+        before: int = db.execute(text("select coalesce(max(id), 0) from payment_run")).scalar_one()
     yield
     with owner.begin() as db:
         db.execute(text("set local session_replication_role = replica"))
