@@ -480,45 +480,92 @@ def test_without_a_sent_summary_nothing_goes_to_wise(
         )
 
 
-def test_a_run_that_changed_since_its_summary_is_not_handed_over(app: Engine, vendor: str) -> None:
+def test_an_add_after_the_summary_waits_for_the_next_run(
+    app: Engine, vendor: str, standin: FastAPI
+) -> None:
+    """Review of PR 237: Benjamin saw the run without it, so it goes to the next run."""
     built = a_run_ready(app, vendor)
-    second = booked(app, vendor, due=DUE, gross_cents=3000, document_number="RE-5001-2")
-    choose(app, second, PaymentChoice.ADD, "Pay it with this run")  # joins after the summary
-    assert status_of(app, second) is S.IN_PAYMENT_RUN
+    late = booked(app, vendor, due=DUE, gross_cents=3000, document_number="RE-5001-2")
+
+    choose(app, late, PaymentChoice.ADD, "Pay it soon")
+
+    assert status_of(app, late) is S.BOOKED
+    with client_for(Through(standin)) as wise:
+        assert hand_over(app, wise, built).handed_over == 1
+    again = build(app, fresh_run())
+    assert late in {d.case_id for d in again.taken}
+
+
+def test_a_hold_after_the_summary_takes_its_vendor_out_and_the_rest_goes_to_wise(
+    app: Engine, vendor: str, standin: FastAPI
+) -> None:
+    """Review of PR 237: the held invoice's vendor leaves the run with its credit note, the
+    other vendors still go to Wise as Benjamin saw them."""
+    other = f"7{uuid.uuid4().int % 10**7:07d}"
+    held = booked(app, vendor, due=DUE, gross_cents=100000, document_number="RE-5004-1")
+    credit = booked(app, vendor, kind=CREDIT, gross_cents=5000, document_number="GS-5004-1")
+    paid = booked(app, other, due=DUE, gross_cents=20000, document_number="RE-5004-2")
+    built = build(app, fresh_run())
+    prepare(app, built)
+    send_summaries(app, Notes(), built.run.handover, runs=[built.run_id])
+
+    choose(app, held, PaymentChoice.HOLD, "Wait for the vendor")
+
+    assert status_of(app, held) is S.BOOKED
+    assert status_of(app, credit) is S.BOOKED  # left with its vendor's transfer
+    assert live_transfers(app, built.run_id, vendor) == []
+    with client_for(Through(standin)) as wise:
+        assert hand_over(app, wise, built).handed_over == 1
+    assert [t["reference"] for t in records(standin).transfers.values()] == ["RE-5004-2"]
+    assert status_of(app, paid) is S.IN_PAYMENT_RUN
+
+
+def test_a_run_that_no_longer_matches_its_summary_is_refused_and_released(
+    app: Engine, owner: Engine, vendor: str
+) -> None:
+    built = a_run_ready(app, vendor)
+    (transfer,) = live_transfers(app, built.run_id, vendor)
+    with owner.begin() as db:  # a state no code path makes: an item without a live transfer
+        db.execute(text("set local session_replication_role = replica"))
+        db.execute(
+            text(
+                "update payment_transfer set withdrawn_at = clock_timestamp(),"
+                " withdrawn_why = 'cases_changed' where id = :t"
+            ),
+            {"t": transfer.id},
+        )
 
     with client_for(Refuse()) as wise:
-        result = hand_over(app, wise, built)  # the item without a transfer stops it
+        result = hand_over(app, wise, built)
 
     assert (result.handed_over, result.waiting, result.failed) == (0, 1, 0)
-    prepare(app, built)  # the new transfer no longer matches the summary either
-    with client_for(Refuse()) as wise:
-        assert hand_over(app, wise, built).handed_over == 0
     with pytest.raises(CaseRuleBroken, match="summary"), unit_of_work(app, RUN_ACTOR) as db:
         db.execute(
             text("update payment_run set handed_over_at = clock_timestamp() where id = :r"),
             {"r": built.run_id},
         )
-
     assert release(app, built).released == 1
     (exception,) = handover_exceptions(app, built.run_id)
     assert exception.facts["why"] == "changed_since_summary"
     assert "went back to the payment pool" in exception.detail
+    assert "Delete" not in exception.detail  # nothing was opened in Wise
 
 
-def test_a_hold_while_handing_over_keeps_the_batch_groups_open(
+def test_a_hold_while_handing_over_is_never_completed_and_says_delete_it(
     app: Engine, vendor: str, standin: FastAPI
 ) -> None:
-    """A hold between adding the transfer and the hand over: the run is not handed over and
-    its batch group is never completed, so nobody can fund it."""
+    """A hold between adding the transfer in Wise and recording it: the run is not handed
+    over, its batch group is never completed, and the exception says to delete it in Wise
+    (review of PR 237)."""
     built = a_run_ready(app, vendor)
     with app.connect() as db:
         invoice: int = db.execute(
             text(
                 "select l.case_id from payment_transfer_case l"
                 " join payment_transfer t on t.id = l.transfer_id"
-                " where t.run_id = :r and l.signed_minor > 0"
+                " where t.run_id = :r and t.vendor_account = :v and l.signed_minor > 0"
             ),
-            {"r": built.run_id},
+            {"r": built.run_id, "v": vendor},
         ).scalar_one()
 
     def hold_after_add(request: httpx.Request, response: httpx.Response) -> httpx.Response:
@@ -527,11 +574,17 @@ def test_a_hold_while_handing_over_keeps_the_batch_groups_open(
         return response
 
     with client_for(Through(standin, hold_after_add)) as wise:
-        result = hand_over(app, wise, built)
+        first = hand_over(app, wise, built)
+        second = hand_over(app, wise, built)
 
-    assert (result.handed_over, result.completed) == (0, 0)
+    assert (first.handed_over, first.completed, second.handed_over) == (0, 0, 0)
     assert run_row(app, built.run_id).handed_over_at is None
     assert all(g["status"] == "NEW" for g in records(standin).batch_groups.values())
+    assert release(app, built).released == 1
+    (exception,) = handover_exceptions(app, built.run_id)
+    (group,) = records(standin).batch_groups.values()
+    assert f'"{group["name"]}"' in exception.detail
+    assert "Delete this batch group in Wise. Do not complete or fund it" in exception.detail
 
 
 # --- AC: retrying never creates a payment twice ---

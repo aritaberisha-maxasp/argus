@@ -20,8 +20,14 @@ keeps around that:
   case is listed in that run (``payment_run_item``, not taken out) and in status In payment
   run.
 - **Only what Benjamin saw** (review of PR 236): nothing goes to Wise, and the run cannot be
-  handed over, unless the summary was sent, lists exactly the live transfers of the run, and
-  every open item of the run is in one of them (no invoice without a transfer, #48).
+  handed over, unless the summary was sent, every live transfer of the run is one it lists,
+  and every open item of the run is in one of them (no invoice without a transfer, #48).
+- **After the summary** (review of PR 237): an add by hand goes to the next run, not to a run
+  whose summary is written. A hold (or a direct debit flag) takes the whole transfer of that
+  vendor and currency out of the run, back to the pool, so the rest of the run still goes to
+  Wise as Benjamin saw it, without that vendor. If a transfer is withdrawn after its batch
+  group was opened in Wise, the run is not handed over and its batch groups are never
+  completed.
 - **Handed over**: ``payment_run.handed_over_at`` can only be set by the payment run job, once
   every live transfer of the run has its Wise transfer. The job sets it right before it marks
   the batch groups completed, so a hold that comes in while it completes them already follows
@@ -135,8 +141,8 @@ begin
   end if;
 end $$;
 
--- No case joins a released run. The add by hand of 0027, now skipping released runs, and a
--- check on every new item.
+-- No case joins a released run, nor a run whose summary is written. The add by hand of 0027,
+-- now skipping both, and a check on every new item.
 create or replace function payment_choice_apply() returns trigger language plpgsql
 security definer
 set search_path = pg_catalog, public, pg_temp as $$
@@ -152,9 +158,12 @@ begin
     return null;
   end if;
   select * into c from invoice_case where id = new.case_id;
+  -- Not a run whose summary is written: Benjamin saw it without this invoice, so the next
+  -- run takes it (review of PR 237).
   select * into r from payment_run
   where handed_over_at is null and released_at is null
     and handover_on >= (clock_timestamp() at time zone 'Europe/Berlin')::date
+    and not exists (select 1 from payment_run_summary s where s.run_id = payment_run.id)
   order by handover_on limit 1;
   if c.status = 'booked' and r.id is not null then
     insert into payment_run_item (run_id, case_id, reason, choice_id)
@@ -173,17 +182,52 @@ drop trigger if exists payment_run_item_open_run on payment_run_item;
 create trigger payment_run_item_open_run before insert on payment_run_item
   for each row execute function payment_run_item_open_run();
 
--- What Benjamin saw is what goes to Wise: the summary was sent, lists exactly the live
--- transfers, and every open item of the run is in one of them (review of PR 236).
+-- A case left a run that is not handed over: its live transfer is withdrawn (0033). Once the
+-- summary is written, the rest of that transfer leaves the run too, back to the pool, so the
+-- run goes on with the transfers Benjamin saw and never gets a new one he did not see
+-- (review of PR 237). Before the summary the job prepares a new transfer for the rest.
+create or replace function payment_run_item_left() returns trigger language plpgsql
+security definer
+set search_path = pg_catalog, public, pg_temp as $$
+declare tid bigint; cid bigint; why text;
+begin
+  if (select handed_over_at from payment_run where id = new.run_id) is not null then
+    return null;
+  end if;
+  for tid in select t.id from payment_transfer t
+             where t.run_id = new.run_id and t.withdrawn_at is null
+               and exists (select 1 from payment_transfer_case l
+                           where l.transfer_id = t.id and l.case_id = new.case_id) loop
+    update payment_transfer set withdrawn_why = 'case_left_run' where id = tid;
+    if exists (select 1 from payment_run_summary where run_id = new.run_id) then
+      for cid in select l.case_id from payment_transfer_case l
+                 join payment_run_item i on i.case_id = l.case_id and i.run_id = new.run_id
+                                        and i.removed_at is null
+                 join invoice_case c on c.id = l.case_id and c.status = 'in_payment_run'
+                 where l.transfer_id = tid order by l.case_id loop
+        why := current_setting('argus.payment_run_leave_why', true);
+        -- Leaving with the run (released) keeps that why; a hold says back to the pool.
+        perform set_config('argus.payment_run_leave_why',
+                           coalesce(nullif(why, ''), 'back_to_pool'), true);
+        update invoice_case set status = 'booked' where id = cid;
+        perform set_config('argus.payment_run_leave_why', coalesce(why, ''), true);
+      end loop;
+    end if;
+  end loop;
+  return null;
+end $$;
+
+-- What Benjamin saw is what goes to Wise: the summary was sent, every live transfer is one it
+-- lists (a vendor held back after it may be missing, never one it does not list), and every
+-- open item of the run is in a live transfer (review of PR 236, review of PR 237).
 create or replace function payment_run_matches_summary(rid bigint) returns boolean
 language sql stable
 set search_path = pg_catalog, public, pg_temp as $$
   select exists (
            select 1 from payment_run_summary s
            where s.run_id = rid and s.status = 'sent'
-             and (select coalesce(array_agg(x order by x), '{}') from unnest(s.transfer_ids) x)
-                 = (select coalesce(array_agg(t.id order by t.id), '{}') from payment_transfer t
-                    where t.run_id = rid and t.withdrawn_at is null))
+             and (select coalesce(array_agg(t.id), '{}') from payment_transfer t
+                  where t.run_id = rid and t.withdrawn_at is null) <@ s.transfer_ids)
      and not exists (
            select 1 from payment_run_item i
            where i.run_id = rid and i.removed_at is null
@@ -233,6 +277,15 @@ begin
                                  where w.transfer_id = t.id and w.wise_transfer_id is not null))
     then
       raise exception 'payment run % is handed over only once every transfer is in Wise', old.id;
+    end if;
+    -- A transfer withdrawn after its batch group was opened in Wise may be in that group: the
+    -- group must never be completed (review of PR 237).
+    if exists (select 1 from wise_payment w
+               join payment_transfer t on t.id = w.transfer_id
+               join wise_batch_group g on g.id = w.batch_group_id
+               where w.run_id = old.id and t.withdrawn_at is not null and g.wise_id is not null)
+    then
+      raise exception 'payment run % changed while it was handed to Wise', old.id;
     end if;
   end if;
   if new.released_why is distinct from old.released_why then
@@ -581,6 +634,20 @@ do $$ begin
     return new;
   end $f$;
   drop function payment_transfer_listed(bigint, bigint);
+  -- payment_run_item_left as in 0033.
+  create or replace function payment_run_item_left() returns trigger language plpgsql
+  security definer
+  set search_path = pg_catalog, public, pg_temp as $f$
+  begin
+    if (select handed_over_at from payment_run where id = new.run_id) is not null then
+      return null;
+    end if;
+    update payment_transfer t set withdrawn_why = 'case_left_run'
+    where t.run_id = new.run_id and t.withdrawn_at is null
+      and exists (select 1 from payment_transfer_case l
+                  where l.transfer_id = t.id and l.case_id = new.case_id);
+    return null;
+  end $f$;
   drop function payment_run_matches_summary(bigint);
   create or replace function payment_run_open(rid bigint) returns void language plpgsql
   set search_path = pg_catalog, public, pg_temp as $f$

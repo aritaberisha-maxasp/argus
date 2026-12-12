@@ -4,7 +4,7 @@ The run (#47) lists the invoices, the transfers (#48) say what each vendor gets,
 has the summary (#49). On the hand over day the sweep then hands the run to Wise:
 
 1. **Check and record first.** In one short unit of work ARGUS checks that the run is what
-   Benjamin saw (the summary lists exactly its live transfers and every open item is in one)
+   Benjamin saw (the summary lists every live transfer and every open item is in one)
    and stores, per transfer, a new ``customerTransactionId`` and the batch group it goes to.
    The database refuses a Wise payment for a case that is not listed in the run (migration
    0034). Nothing is sent before this is committed, so a retry always sends the same ID and
@@ -21,7 +21,8 @@ has the summary (#49). On the hand over day the sweep then hands the run to Wise
    in Wise; the database checks it all again. Only then is each batch group marked
    ``COMPLETED``, so a hold that comes in meanwhile already follows #47 (Benjamin removes that
    transfer in Wise before funding). If the run changed while it was being handed over, it is
-   not handed over and its batch groups are never completed, so nobody can fund them.
+   not handed over and its batch groups are never completed; the exception tells Benjamin to
+   delete them in Wise and not fund them.
 5. **Read back.** Each completed batch group is read back and compared with what ARGUS
    handed over: the same transfers, recipients, amounts and IDs. A difference puts the run in
    the exception queue for Benjamin before he funds it.
@@ -29,6 +30,9 @@ has the summary (#49). On the hand over day the sweep then hands the run to Wise
 ARGUS stops there. It never funds or releases anything: the Wise client refuses every call that
 is not on its allowlist (NF-04).
 
+- **After the summary** an add by hand waits for the next run. A hold, or a case that leaves,
+  takes its whole vendor and currency transfer out of the run; the other transfers still go
+  to Wise, so the hand over never pays more than Benjamin saw.
 - **Shadow mode** calls nothing in Wise. The run is released to the pool after its day.
 - **A run that missed its hand over day** (not handed over by the end of it: shadow mode, Wise
   not set, Wise refused, or the run changed after the summary) is released: its cases go back
@@ -45,7 +49,7 @@ only, never a vendor, IBAN or amount (NF-03).
 import json
 import logging
 import uuid
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -144,8 +148,9 @@ _MISSED = """
            exists (select 1 from exception_item e
                    where e.reason::text = 'payment_summary_not_sent'
                      and e.facts ->> 'fingerprint' = 'payment_run:' || r.id) as summary_exception,
-           exists (select 1 from wise_batch_group g where g.run_id = r.id and g.wise_id is not null)
-             as opened_in_wise
+           array(select g.name from wise_batch_group g
+                 where g.run_id = r.id and g.wise_id is not null and g.completed_at is null
+                 order by g.id) as opened_in_wise
     from payment_run r left join payment_run_summary s on s.run_id = r.id
     where r.handover_on < :today and r.handed_over_at is null and r.released_at is null
     order by r.id
@@ -179,7 +184,7 @@ _PAYMENTS = """
     from wise_payment w
     join wise_batch_group g on g.id = w.batch_group_id
     join payment_transfer t on t.id = w.transfer_id
-    where w.run_id = :run
+    where w.run_id = :run and t.withdrawn_at is null
     order by w.id
 """
 
@@ -580,16 +585,21 @@ WHY_TEXT = {
 }
 
 
-def _missed_text(planned_on: date, handover_on: date, why: str, opened_in_wise: bool) -> str:
+def _missed_text(
+    planned_on: date, handover_on: date, why: str, opened_in_wise: Sequence[str]
+) -> str:
     text_ = (
         f"The payment run planned {planned_on:%d.%m.%Y} was not handed over to Wise on its hand"
         f" over day ({handover_on:%d.%m.%Y}). {WHY_TEXT[why]} Its invoices went back to the"
         " payment pool, and the next run takes them."
     )
     if opened_in_wise:
+        names = ", ".join(f'"{name}"' for name in opened_in_wise)
+        group = "this batch group" if len(opened_in_wise) == 1 else "these batch groups"
         text_ += (
-            " ARGUS had opened a batch group for it in Wise but never completed it, so nobody can"
-            " fund it. You can delete it in Wise."
+            f" ARGUS had opened {group} in Wise and never completed it: {names}. Delete"
+            f" {group} in Wise. Do not complete or fund it: its invoices are paid by a later"
+            " run, so funding it would pay them twice."
         )
     return text_ + " Check why, then end this exception."
 
