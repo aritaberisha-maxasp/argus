@@ -209,11 +209,12 @@
     const back = sessionStorage.getItem(RETURN_KEY);
     if (back !== null) {
       sessionStorage.removeItem(RETURN_KEY);
-      // The demo mailbox page (#135), the invoice status page (#62) and the approval page
-      // (#38) sign in through this page and come back here. Only these fixed addresses, so
-      // nothing can send people away.
+      // The demo mailbox page (#135), the invoice status page (#62), the approval page (#38)
+      // and the voucher page (#42) sign in through this page and come back here. Only these
+      // fixed addresses, so nothing can send people away.
       if (back === "/mailbox" || /^\/invoices(\?[A-Za-z0-9_=&%.+-]*)?$/.test(back) ||
-          /^\/approvals(\/\d{1,19})?$/.test(back)) {
+          /^\/approvals(\/\d{1,19})?$/.test(back) ||
+          /^\/vouchers\/[0-9a-f]{64}(\/xml)?$/.test(back)) {
         window.location.replace(back);
         return null;
       }

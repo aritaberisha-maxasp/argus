@@ -101,6 +101,8 @@ EVENT_TEXT: dict[str, str] = {
     "datev_booking_refused": "DATEV refused the booking",
     "datev_booking_not_sent": "The booking did not reach DATEV, ARGUS sends it again",
     "datev_booking_unclear": "DATEV holds the invoice number with another amount",
+    # The voucher link of a booking opened (#42, NF-01).
+    "voucher_opened": "A person opened the voucher",
 }
 
 REFUSAL_TEXT = {
@@ -343,6 +345,11 @@ def describe(
             )
         who = "A person entered" if details.get("source") == "person" else "ARGUS proposed"
         return f"{who} G/L account {details['gl_account']} with {key}"
+    if event_type == "voucher_opened" and details.get("name"):
+        what_opened = (
+            "the e-invoice XML of the voucher" if details.get("part") == "xml" else ("the voucher")
+        )
+        return f"{details['name']} opened {what_opened}"
     if event_type == "approval_decided" and details.get("name") and details.get("decision"):
         verb = "approved" if details["decision"] == "approved" else "rejected"
         deputy = (

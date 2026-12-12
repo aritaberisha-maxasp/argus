@@ -521,7 +521,12 @@ def sweep(
                 # The Wise rate for a case in another currency than EUR (#44) comes from the
                 # same read only Wise client as the approval check (#39).
                 rates = sorting.approvals.rates if sorting.approvals is not None else None
-                result.bookings = book_approved(engine, sorting.vendors, rates=rates)
+                # The voucher links open the original in the ARGUS app (#42). Nothing reaches
+                # Approved without the app's address, which the approval requests need too.
+                app_url = sorting.approvals.app_url if sorting.approvals is not None else None
+                result.bookings = book_approved(
+                    engine, sorting.vendors, rates=rates, app_url=app_url
+                )
                 result.failed += result.bookings.failed
         elif sorting is not None:
             seen = observe_person(engine, graph, sorting.person_folders, in_inbox)
