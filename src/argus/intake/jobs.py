@@ -388,6 +388,9 @@ def services_from_env(
                 graph if graph.forward_to else None,
                 # The vendors' IBANs for the transfers (#48); without DATEV they wait.
                 datev=datev[0] if datev is not None else None,
+                # The hand over (#50); without Wise a run goes back to the pool after its day.
+                wise=_wise_handover(connections, resources),
+                balances=bank.balances,
             )
             if calls == SWEEP_JOB_CALLS
             else None
@@ -455,6 +458,18 @@ def _wise_rates(connections: Connections, resources: ExitStack) -> WiseClient | 
         client = connections.wise_client()
     except (NotConnected, ConnectionSettingsError):
         log.info("Wise is not set, so invoices in another currency wait after the first approval")
+        return None
+    resources.callback(client.close)
+    return client
+
+
+def _wise_handover(connections: Connections, resources: ExitStack) -> WiseClient | None:
+    """The Wise client that hands payment runs over (#50), or None while Wise is not set. It
+    can only prepare: the allowlist refuses every call that funds or releases (NF-04)."""
+    try:
+        client = connections.wise_client()
+    except (NotConnected, ConnectionSettingsError):
+        log.info("Wise is not set, so payment runs go back to the pool after their day")
         return None
     resources.callback(client.close)
     return client
