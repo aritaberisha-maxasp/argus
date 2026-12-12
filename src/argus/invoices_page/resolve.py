@@ -171,9 +171,17 @@ _CARRY_ON: dict[ExceptionReason, tuple[Choice, ...]] = {
     ExceptionReason.TAX_KEY_UNCONFIRMED: (NO_TAX_KEY_IS_RIGHT,),
     # ARGUS ends it itself once it reads the Wise rate; carrying on would not bring it (#211).
     ExceptionReason.WISE_RATE_MISSING: (),
+    # Once the bank details are fixed in DATEV, the invoice goes back to the pool (#48).
+    ExceptionReason.VENDOR_IBAN_MISSING: (FIXED_IN_DATEV, CARRY_ON),
 }
 # Reasons that never close the case from here.
-_NEVER_CLOSE = frozenset({ExceptionReason.PAYMENT_FAILED, ExceptionReason.TRANSFER_TO_REMOVE})
+_NEVER_CLOSE = frozenset(
+    {
+        ExceptionReason.PAYMENT_FAILED,
+        ExceptionReason.TRANSFER_TO_REMOVE,
+        ExceptionReason.VENDOR_IBAN_MISSING,  # booked, so it is never closed from here
+    }
+)
 
 # A sentence for the page when the exception cannot end here, or only partly.
 NOTES: dict[ExceptionReason, str] = {

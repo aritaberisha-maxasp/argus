@@ -89,6 +89,8 @@ EVENT_TEXT: dict[str, str] = {
     "payment_run_case_removed": "The invoice was taken out of its payment run",
     "payment_choice_made": "A person changed whether the invoice is paid in a run",
     "payment_stop_notice_sent": "ARGUS emailed Benjamin to remove the transfer in Wise",
+    "payment_transfer_prepared": "ARGUS prepared the transfer for the invoice",
+    "payment_transfer_withdrawn": "ARGUS withdrew the prepared transfer for the invoice",
     "payment_stop_notice_not_sent": (
         "ARGUS did not email Benjamin to remove the transfer in Wise (shadow mode)"
     ),
@@ -250,13 +252,37 @@ def _payment_text(event_type: str, details: dict[str, Any]) -> str | None:
     if event_type == "payment_run_case_removed":
         why = REMOVED_TEXT.get(str(details.get("why")))
         return f"The invoice was taken out of {run}" + (f": {why}" if why else "")
+    if event_type == "payment_transfer_prepared" and isinstance(details.get("amount_minor"), int):
+        invoices = details.get("invoices")
+        what = (
+            f"{invoices} invoices" if isinstance(invoices, int) and invoices != 1 else "1 invoice"
+        )
+        return (
+            f"ARGUS prepared a transfer of {_euros(details['amount_minor'])}"
+            f" {details.get('currency')} to vendor account {details.get('vendor_account')}"
+            f" (IBAN ending {details.get('iban_last4')}) for {what} in {run}"
+        )
+    if event_type == "payment_transfer_withdrawn":
+        why = WITHDRAWN_TEXT.get(str(details.get("why")))
+        return f"ARGUS withdrew the prepared transfer in {run}" + (f": {why}" if why else "")
     return None
+
+
+WITHDRAWN_TEXT = {
+    "cases_changed": "the invoices of the vendor in the run changed, so it prepares a new one",
+    "case_left_run": "an invoice of the transfer left the run",
+}
 
 
 REMOVED_TEXT = {
     "payment_hold": "held back, back in the pool",
     "direct_debit": "paid by direct debit, back in the pool",
     "back_to_pool": "back in the pool",
+    "no_iban": "DATEV gave no IBAN for the vendor, see the exception",
+    "credit_exceeds_invoices": (
+        "the vendor's credit notes are not smaller than its invoices, so nothing was paid;"
+        " back in the pool"
+    ),
 }
 
 

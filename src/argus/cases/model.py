@@ -88,6 +88,9 @@ class ExceptionReason(StrEnum):
     # first approval, so it cannot check it against EUR 5,000. ARGUS keeps trying and ends this
     # itself once the rate is stored; a person can only reject the invoice (#211).
     WISE_RATE_MISSING = "wise_rate_missing"
+    # DATEV holds no IBAN for the vendor of an invoice in a payment run, or could not say right
+    # now. The invoice left the run; once a person ends this, it is back in the pool (#48).
+    VENDOR_IBAN_MISSING = "vendor_iban_missing"
 
 
 class Outcome(StrEnum):

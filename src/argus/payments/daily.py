@@ -1,4 +1,5 @@
-"""The payment step of the sweep (#47): build the run on its hand over day, send stop notices.
+"""The payment step of the sweep (#47): build the run on its hand over day, prepare its
+transfers (#48), send stop notices.
 
 The issue left it to the architect whether the daily job is the sweep or a job of its own. It is
 the sweep: it already runs every 5 minutes, holds a lock so only one runs at a time, has the
@@ -16,8 +17,10 @@ from datetime import date
 from sqlalchemy import Engine
 
 from argus.bank.notices import Notifier
+from argus.datev.gateway import DatevGateway
 from argus.payments.notices import NoticePass, send_stop_notices
 from argus.payments.run import BuiltRun, build_due_run
+from argus.payments.transfers import TransferPass, prepare_transfers
 
 log = logging.getLogger("argus.payments.daily")
 
@@ -25,14 +28,17 @@ log = logging.getLogger("argus.payments.daily")
 @dataclass(frozen=True)
 class Payments:
     """What the sweep needs for payments: who sends Benjamin a notice, or None while
-    ``ARGUS_REMINDER_FORWARD_TO`` is not set (the notices then wait)."""
+    ``ARGUS_REMINDER_FORWARD_TO`` is not set (the notices then wait), and DATEV for the
+    vendors' IBANs, or None while DATEV is not set (the transfers then wait, #48)."""
 
     notifier: Notifier | None
+    datev: DatevGateway | None = None
 
 
 @dataclass
 class PaymentPass:
     built: BuiltRun | None = None
+    transfers: TransferPass = field(default_factory=TransferPass)
     notices: NoticePass = field(default_factory=NoticePass)
     failed: int = 0
 
@@ -45,6 +51,13 @@ def run_payments(engine: Engine, payments: Payments, today: date | None = None) 
     except Exception:
         log.exception("The payment run could not be built, the next sweep tries again")
         result.failed += 1
+    if payments.datev is not None:
+        try:
+            result.transfers = prepare_transfers(engine, payments.datev)
+            result.failed += result.transfers.failed
+        except Exception:
+            log.exception("Payment transfers could not be prepared, the next sweep tries again")
+            result.failed += 1
     try:
         result.notices = send_stop_notices(engine, payments.notifier)
         result.failed += result.notices.failed
