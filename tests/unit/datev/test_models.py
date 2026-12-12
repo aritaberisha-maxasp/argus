@@ -43,7 +43,10 @@ def test_a_complete_booking_is_accepted() -> None:
         ({"document_number": "X" * 37}, "at most 36 characters"),
         ({"original_currency": "GBP"}, "original currency and original amount go together"),
         ({"original_gross": Decimal("50.00")}, "original currency and original amount go"),
-        ({"kind": BookingKind.CREDIT_NOTE}, "a credit note names the invoice it corrects"),
+        (
+            {"kind": BookingKind.CREDIT_NOTE, "account": 10001},
+            "a credit note to a customer names the invoice it corrects",
+        ),
         (
             {"service_period_start": date(2026, 9, 30), "service_period_end": date(2026, 9, 1)},
             "service period ends before it starts",
@@ -62,6 +65,15 @@ def test_a_credit_note_naming_its_invoice_is_accepted() -> None:
     )
 
     assert booking.kind is BookingKind.CREDIT_NOTE
+
+
+@pytest.mark.req("BK-05")
+def test_a_supplier_credit_note_may_leave_out_the_invoice_it_corrects() -> None:
+    """ARGUS does not read that number from a supplier's credit note yet (#45). AR-08 asks for
+    it on credit notes to customers only, and those are still refused without it."""
+    booking = Booking.model_validate({**VALID, "kind": BookingKind.CREDIT_NOTE})
+
+    assert (booking.kind, booking.original_document_number) == (BookingKind.CREDIT_NOTE, None)
 
 
 @pytest.mark.req("BK-04")

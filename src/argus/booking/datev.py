@@ -1,4 +1,5 @@
-"""Book every approved incoming invoice in DATEV (#41, BK-01, BK-02, BK-03, BK-06, BK-07).
+"""Book every approved incoming invoice and credit note in DATEV (#41, #45, BK-01, BK-02,
+BK-03, BK-05, BK-06, BK-07).
 
 As soon as an invoice is approved, the next live sweep books it in DATEV through the gateway
 (ADR 0002): on the vendor account, to the G/L account and tax key of the case's current
@@ -50,8 +51,16 @@ sees it on the queue page and in the daily digest (BK-06, EX-03):
   with no tax key. A blank key copied from the booking history (for example rent) is booked as
   it is.
 
-**Not yet.** Invoices in another currency wait in Approved until #44 converts them to EUR, and
-credit notes until #45 books them. Nothing is sent for them, and nothing fails.
+**Credit notes** (#45, BK-05) are booked the same way, as a credit note on the vendor account:
+DATEV gets the amounts above zero with the side of the account that marks a credit note
+(``BookingKind.CREDIT_NOTE``), and lists the posting below zero. ARGUS keeps the case's own sign
+in ``datev_booking`` (a credit note's amounts are below zero there) and looks for the negative
+gross in DATEV, before sending and after a lost answer. Once booked, a credit note waits in the
+payment pool, and the next run offsets it against an invoice of the same vendor (#47, #48).
+Texts for the exception queue say "credit note" for these cases.
+
+**Not yet.** Invoices and credit notes in another currency wait in Approved until #44 converts
+them to EUR. Nothing is sent for them, and nothing fails.
 
 **One pass at a time.** An open attempt from a pass that is still waiting for DATEV looks the
 same as one left by a crash. Only the sweep calls ``book_approved``, and the sweep lock lets one
@@ -103,6 +112,10 @@ REJECT_ONLY = (
     "Reject the invoice only if it must never be paid: that closes it for good, unbooked and "
     "unpaid."
 )
+REJECT_ONLY_CREDIT_NOTE = (
+    "Reject the credit note only if it must never count: that closes it for good, unbooked and "
+    "never offset against a payment."
+)
 # The DATEV booking text holds at most 60 characters.
 DESCRIPTION_MAX = 60
 
@@ -144,13 +157,31 @@ def voucher_link(connection: Connection, case_id: int) -> str | None:
 # ----------------------------------------------------------------- what gets booked
 
 
+def _what(kind: CaseKind | str) -> str:
+    """ "credit note" or "invoice", for the texts a person reads (#45)."""
+    return "credit note" if CaseKind(kind) is CaseKind.INCOMING_CREDIT_NOTE else "invoice"
+
+
+def _reject_only(kind: CaseKind | str) -> str:
+    return REJECT_ONLY_CREDIT_NOTE if _what(kind) == "credit note" else REJECT_ONLY
+
+
+def _posted_gross(kind: CaseKind | str, gross: Decimal) -> Decimal:
+    """The gross amount as DATEV lists the posting: a credit note below zero, an invoice above
+    (#45). The case may carry a credit note's amount either way, as its document shows it."""
+    return -abs(gross) if _what(kind) == "credit note" else gross
+
+
 @dataclass(frozen=True)
 class Prepared:
-    """A booking ready to send, with the proposal and decision it rests on."""
+    """A booking ready to send, with the proposal and decision it rests on. ``sign`` is the
+    sign of the case's amounts, which ``datev_booking`` keeps (a credit note is mostly below
+    zero); the booking itself is always above zero (#45)."""
 
     booking: Booking
     proposal_id: int
     decision_id: int
+    sign: int = 1
 
 
 @dataclass(frozen=True)
@@ -202,15 +233,20 @@ def _booking_error(detail: str, problem: str, **facts: Any) -> Problem:
 
 
 def prepare(connection: Connection, case_id: int) -> Prepared | Problem:
-    """What ARGUS would send to DATEV for this approved invoice, or why it cannot. Reads only."""
+    """What ARGUS would send to DATEV for this approved invoice or credit note, or why it
+    cannot. Reads only."""
     row = connection.execute(text(_CASE), {"id": case_id}).mappings().one()
     fields: dict[str, Any] = row["fields"] or {}
+    kind = CaseKind(row["kind"])
+    credit_note = kind is CaseKind.INCOMING_CREDIT_NOTE
+    what = _what(kind)
+    reject_only = _reject_only(kind)
     proposal = current_proposal(connection, case_id)
     if proposal is None:
         return _booking_error(
-            "ARGUS cannot book this invoice: it has no G/L account and tax key proposal for its "
+            f"ARGUS cannot book this {what}: it has no G/L account and tax key proposal for its "
             "vendor account. Nothing was sent to DATEV. ARGUS cannot yet send it back for "
-            "approval from here, so ask Arita. " + REJECT_ONLY,
+            "approval from here, so ask Arita. " + reject_only,
             "no_account_proposal",
         )
     decision = connection.execute(
@@ -222,9 +258,9 @@ def prepare(connection: Connection, case_id: int) -> Prepared | Problem:
     ).one_or_none()
     if decision is None or decision.proposal_id != proposal.id:
         return _booking_error(
-            "ARGUS cannot book this invoice: its G/L account and tax key are not the ones the "
+            f"ARGUS cannot book this {what}: its G/L account and tax key are not the ones the "
             "approver saw. Nothing was sent to DATEV. ARGUS cannot yet send it back for approval "
-            "from here, so ask Arita. " + REJECT_ONLY,
+            "from here, so ask Arita. " + reject_only,
             "account_not_approved",
             proposal_id=proposal.id,
         )
@@ -237,17 +273,17 @@ def prepare(connection: Connection, case_id: int) -> Prepared | Problem:
         return Problem(
             ExceptionReason.TAX_KEY_UNCONFIRMED,
             f"{proposal.proposed_by_name or 'A person'} entered G/L account "
-            f"{proposal.gl_account} with no tax key, but did not confirm that this invoice has "
-            "none. ARGUS does not book an empty tax key by default. If the invoice really has no "
+            f"{proposal.gl_account} with no tax key, but did not confirm that this {what} has "
+            f"none. ARGUS does not book an empty tax key by default. If the {what} really has no "
             'tax key (no input VAT is reclaimed then), pick "No tax key is right, carry on" and '
             "ARGUS books it. If it needs a tax key, ask Arita: the account cannot change after "
-            "approval yet. Nothing was sent to DATEV. " + REJECT_ONLY,
+            "approval yet. Nothing was sent to DATEV. " + reject_only,
             {"proposal_id": proposal.id, "gl_account": proposal.gl_account},
         )
     link = voucher_link(connection, case_id)
     if link is None:
         return _booking_error(
-            "ARGUS cannot book this invoice: it holds no stored invoice file to attach as the "
+            f"ARGUS cannot book this {what}: it holds no stored {what} file to attach as the "
             "voucher, and a booking without its voucher is not allowed (GoBD). Nothing was sent "
             "to DATEV.",
             "no_voucher_link",
@@ -259,7 +295,7 @@ def prepare(connection: Connection, case_id: int) -> Prepared | Problem:
     missing = [
         words
         for words, value in (
-            ("the invoice date", document_date),
+            (f"the {what} date", document_date),
             ("the net amount", net),
             ("the VAT amount", vat),
             ("the gross amount", gross),
@@ -268,26 +304,37 @@ def prepare(connection: Connection, case_id: int) -> Prepared | Problem:
     ]
     if missing:
         return _booking_error(
-            f"ARGUS cannot book this invoice: it cannot read {_listed(missing)} of the invoice. "
+            f"ARGUS cannot book this {what}: it cannot read {_listed(missing)} of the {what}. "
             "Nothing was sent to DATEV.",
             "values_missing",
-            missing=[m.removeprefix("the ").replace(" ", "_") for m in missing],
+            missing=[
+                m.removeprefix("the ").replace("credit note", "invoice").replace(" ", "_")
+                for m in missing
+            ],
         )
     if document_date is None or net is None or vat is None:  # listed as missing above
         raise AssertionError("unreachable")
-    if net + vat != gross:
+    # A credit note may show its amounts above or below zero; DATEV gets them above zero and
+    # the side of the account marks the credit note (#45). Net and VAT must agree in sign.
+    sign = -1 if credit_note and gross < 0 else 1
+    adds_up = (
+        (abs(net + vat) == abs(gross) and net * vat >= 0) if credit_note else net + vat == gross
+    )
+    if not adds_up:
         return _booking_error(
-            f"ARGUS cannot book this invoice: net {_eur(net)} plus VAT {_eur(vat)} is not the "
+            f"ARGUS cannot book this {what}: net {_eur(net)} plus VAT {_eur(vat)} is not the "
             f"gross amount {_eur(gross)}. Nothing was sent to DATEV.",
             "amounts_do_not_add_up",
             net_minor=net,
             vat_minor=vat,
             gross_minor=gross,
         )
+    if credit_note:
+        net, vat, gross = abs(net), abs(vat), abs(gross)
     try:
         booking = Booking(
             case_id=str(case_id),
-            kind=BookingKind.INVOICE,
+            kind=BookingKind.CREDIT_NOTE if credit_note else BookingKind.INVOICE,
             account=int(row["partner_account"]),
             contra_account=int(proposal.gl_account),
             tax_key=proposal.tax_key,
@@ -304,11 +351,14 @@ def prepare(connection: Connection, case_id: int) -> Prepared | Problem:
         # The document number is too long for DATEV, or a value is out of range. No values in
         # the detail's place of the log, only the case ID.
         return _booking_error(
-            "ARGUS cannot book this invoice: DATEV takes at most 36 characters as the invoice "
-            "number, and the amounts must be above zero. Nothing was sent to DATEV.",
+            f"ARGUS cannot book this {what}: DATEV takes at most 36 characters as the {what} "
+            "number, and the amounts must not be zero. Nothing was sent to DATEV."
+            if credit_note
+            else "ARGUS cannot book this invoice: DATEV takes at most 36 characters as the "
+            "invoice number, and the amounts must be above zero. Nothing was sent to DATEV.",
             "not_bookable",
         )
-    return Prepared(booking, proposal.id, decision.id)
+    return Prepared(booking, proposal.id, decision.id, sign)
 
 
 def _confirmed_in_queue(connection: Connection, case_id: int, proposal_id: int) -> bool:
@@ -350,7 +400,7 @@ class BookingPass:
     stopped: int = 0  # not sent, the case is in the exception queue (see Problem)
     not_sent: int = 0  # DATEV did not answer or does not hold it; the next pass sends it
     unclear: int = 0  # after a lost answer DATEV holds another amount; exception queue
-    waiting: int = 0  # another currency (#44) or a credit note (#45)
+    waiting: int = 0  # another currency than EUR, until #44 converts it
     found_before_sending: int = 0  # DATEV held it already, nothing sent (also counted in booked)
     failed: int = 0
 
@@ -403,7 +453,8 @@ def book_approved(
     live: Callable[[Engine], bool] = is_live,
     today: Callable[[], date] = date.today,
 ) -> BookingPass:
-    """Book every approved incoming invoice once (#41). Runs at the end of every live sweep,
+    """Book every approved incoming invoice and credit note once (#41, #45). Runs at the end of
+    every live sweep,
     after the approval requests. A case that fails is logged and retried by the next pass.
     ``cases`` limits the pass to these case IDs (tests share one database)."""
     result = BookingPass()
@@ -451,7 +502,7 @@ def _book_one(
     if item.open_attempt is not None:
         _look_up(engine, datev, item.open_attempt, result)
         return
-    if item.kind is not CaseKind.INCOMING_INVOICE or item.currency != "EUR":
+    if item.currency != "EUR":
         result.waiting += 1
         return
     with engine.connect() as connection:
@@ -486,6 +537,8 @@ def _held_by_datev(
     """Look in DATEV before sending (compliance review of PR 226). True when nothing may be
     sent now: DATEV holds the number already, or could not be asked."""
     booking = prepared.booking
+    kind = _kind_of(booking)
+    what = _what(kind)
     day = booking.document_date
     try:
         postings = datev.list_postings(booking.account, date(day.year, 1, 1), max(day, today))
@@ -497,7 +550,11 @@ def _held_by_datev(
     if not same_number:
         return False
     match = next(
-        (p for p in same_number if _is_this_booking(p, booking.gross, booking.contra_account)),
+        (
+            p
+            for p in same_number
+            if _is_this_booking(p, _posted_gross(kind, booking.gross), booking.contra_account)
+        ),
         None,
     )
     if match is not None:
@@ -514,14 +571,14 @@ def _held_by_datev(
         open_exception(
             db,
             ExceptionReason.BOOKING_ERROR,
-            f"DATEV already holds invoice number {booking.document_number} on vendor account "
+            f"DATEV already holds {what} number {booking.document_number} on vendor account "
             f"{booking.account}, but with another amount or G/L account than "
             f"{_eur(to_cents(booking.gross))} on {str(booking.contra_account).zfill(4)}. It may "
             "also be a payment under the same number. ARGUS sent nothing. Check in DATEV what "
-            "was booked. If this invoice was booked by hand, correct the amount or account "
+            f"was booked. If this {what} was booked by hand, correct the amount or account "
             "there; if it was never booked, book it by hand. Then pick “Fixed in DATEV, carry "
             "on”: ARGUS looks again and takes it as booked once amount and G/L account match. "
-            + REJECT_ONLY,
+            + _reject_only(kind),
             case_id=case_id,
             facts={"problem": "found_other_amount_before_sending"},
         )
@@ -531,7 +588,8 @@ def _held_by_datev(
 
 
 def _record_found(engine: Engine, case_id: int, prepared: Prepared, reference: str) -> bool:
-    """Record that DATEV holds the invoice already, and move the case to Booked."""
+    """Record that DATEV holds the invoice or credit note already, and move the case to
+    Booked."""
     try:
         with unit_of_work(engine, BOOKING_ACTOR) as db:
             db.execute(
@@ -557,7 +615,10 @@ def _record_found(engine: Engine, case_id: int, prepared: Prepared, reference: s
 
 
 def _attempt_values(case_id: int, prepared: Prepared) -> dict[str, Any]:
+    """What ``datev_booking`` keeps: the case's own sign, so a credit note's amounts are below
+    zero there (#45)."""
     booking = prepared.booking
+    sign = prepared.sign
     return {
         "case_id": case_id,
         "proposal_id": prepared.proposal_id,
@@ -567,9 +628,9 @@ def _attempt_values(case_id: int, prepared: Prepared) -> dict[str, Any]:
         "tax_key": booking.tax_key,
         "number": booking.document_number,
         "day": booking.document_date,
-        "net": to_cents(booking.net),
-        "vat": to_cents(booking.vat),
-        "gross": to_cents(booking.gross),
+        "net": sign * to_cents(booking.net),
+        "vat": sign * to_cents(booking.vat),
+        "gross": sign * to_cents(booking.gross),
         "due": booking.due_date,
         "voucher": booking.voucher_link,
     }
@@ -613,7 +674,7 @@ def _send(
             open_exception(
                 db,
                 ExceptionReason.BOOKING_ERROR,
-                _refusal_detail(refusal, booking),
+                _refusal_detail(refusal, booking, _what(_kind_of(booking))),
                 case_id=case_id,
                 facts={
                     "problem": "datev_refused",
@@ -653,8 +714,10 @@ def _look_up(engine: Engine, datev: DatevGateway, attempt: int, result: BookingP
     with engine.connect() as connection:
         sent = connection.execute(
             text(
-                "select case_id, vendor_account, gl_account, document_number, document_date,"
-                " gross_minor from datev_booking where id = :id and outcome is null"
+                "select b.case_id, b.vendor_account, b.gl_account, b.document_number,"
+                " b.document_date, b.gross_minor, c.kind"
+                " from datev_booking b join invoice_case c on c.id = b.case_id"
+                " where b.id = :id and b.outcome is null"
             ),
             {"id": attempt},
         ).one_or_none()
@@ -669,7 +732,8 @@ def _look_up(engine: Engine, datev: DatevGateway, attempt: int, result: BookingP
         result.failed += 1
         return
     same_number = [p for p in postings if p.document_number == sent.document_number]
-    gross = from_cents(sent.gross_minor)
+    gross = _posted_gross(sent.kind, from_cents(sent.gross_minor))
+    what = _what(sent.kind)
     if any(_is_this_booking(p, gross, int(sent.gl_account)) for p in same_number):
         reference = (
             f"found:{fiscal_year_id(sent.document_date)}:{sent.vendor_account}"
@@ -688,14 +752,14 @@ def _look_up(engine: Engine, datev: DatevGateway, attempt: int, result: BookingP
             open_exception(
                 db,
                 ExceptionReason.BOOKING_ERROR,
-                f"ARGUS sent this invoice to DATEV, but the answer got lost. DATEV now holds "
-                f"invoice number {sent.document_number} on vendor account "
+                f"ARGUS sent this {what} to DATEV, but the answer got lost. DATEV now holds "
+                f"{what} number {sent.document_number} on vendor account "
                 f"{sent.vendor_account}, but with another amount or G/L account than "
-                f"{_eur(sent.gross_minor)} on {sent.gl_account}. It may also be a payment "
+                f"{_eur(abs(sent.gross_minor))} on {sent.gl_account}. It may also be a payment "
                 "under the same number. Check in DATEV what was "
                 "booked and correct it there. Then pick “Fixed in DATEV, carry on”: ARGUS looks "
                 "again and takes it as booked once amount and G/L account match, so it is never "
-                "booked twice. " + REJECT_ONLY,
+                "booked twice. " + _reject_only(sent.kind),
                 case_id=sent.case_id,
                 facts={"problem": "found_other_amount", "booking_id": attempt},
             )
@@ -709,8 +773,9 @@ def _look_up(engine: Engine, datev: DatevGateway, attempt: int, result: BookingP
 
 def _is_this_booking(posting: Posting, gross: Decimal, gl_account: int) -> bool:
     """A posting in DATEV is this invoice's booking only with the same gross amount on the same
-    G/L account. A payment under the same number and amount goes to the bank account, so it is
-    never taken for the booking (compliance re-check of PR 226)."""
+    G/L account. ``gross`` is as DATEV lists it (:func:`_posted_gross`), so a credit note only
+    matches a posting below zero (#45). A payment under the same number and amount goes to the
+    bank account, so it is never taken for the booking (compliance re-check of PR 226)."""
     return posting.gross == gross and posting.contra_account == gl_account
 
 
@@ -758,9 +823,9 @@ def _mark_booked(db: Connection, case_id: int, reference: str) -> bool:
 
 _REFUSAL_TEXT: dict[RejectionReason, str] = {
     RejectionReason.PERIOD_CLOSED: (
-        "DATEV refused the booking: the period of the invoice date {day} is closed. Book it by "
+        "DATEV refused the booking: the period of the {what} date {day} is closed. Book it by "
         "hand in the right period, or have the period opened in DATEV. Then pick “Fixed in "
-        "DATEV, carry on”. ARGUS looks in DATEV before it sends again: an invoice booked by "
+        "DATEV, carry on”. ARGUS looks in DATEV before it sends again: {a_what} booked by "
         "hand is taken as booked and not sent twice."
     ),
     RejectionReason.UNKNOWN_ACCOUNT: (
@@ -769,8 +834,8 @@ _REFUSAL_TEXT: dict[RejectionReason, str] = {
         "and ARGUS books it again."
     ),
     RejectionReason.DUPLICATE_DOCUMENT_NUMBER: (
-        "DATEV refused the booking: it already holds invoice number {number} on vendor account "
-        "{account}. Check in DATEV whether this invoice is booked already. If it is and the "
+        "DATEV refused the booking: it already holds {what} number {number} on vendor account "
+        "{account}. Check in DATEV whether this {what} is booked already. If it is and the "
         "amount is right, pick “Fixed in DATEV, carry on” and ARGUS links that booking. If the "
         "amount is wrong, correct it in DATEV first, then pick the same."
     ),
@@ -779,14 +844,24 @@ _REFUSAL_TEXT: dict[RejectionReason, str] = {
         "booking without its voucher is not allowed (GoBD). Nothing was sent to DATEV."
     ),
     RejectionReason.INVALID: (
-        "DATEV refused the booking as invalid: {message}. Check the invoice and the accounts in "
+        "DATEV refused the booking as invalid: {message}. Check the {what} and the accounts in "
         "DATEV, then pick “Fixed in DATEV, carry on” and ARGUS books it again."
     ),
 }
 
 
-def _refusal_detail(refusal: BookingRejected, booking: Booking) -> str:
+def _kind_of(booking: Booking) -> CaseKind:
+    return (
+        CaseKind.INCOMING_CREDIT_NOTE
+        if booking.kind is BookingKind.CREDIT_NOTE
+        else CaseKind.INCOMING_INVOICE
+    )
+
+
+def _refusal_detail(refusal: BookingRejected, booking: Booking, what: str = "invoice") -> str:
     return _REFUSAL_TEXT[refusal.reason].format(
+        what=what,
+        a_what=f"a {what}" if what == "credit note" else f"an {what}",
         day=booking.document_date.strftime("%d.%m.%Y"),
         account=booking.account,
         gl=str(booking.contra_account).zfill(4),

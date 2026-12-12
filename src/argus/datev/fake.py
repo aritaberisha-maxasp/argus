@@ -33,6 +33,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from argus.datev.datevconnect import API_ROOT, fiscal_year_id
+from argus.datev.models import FIRST_VENDOR_ACCOUNT
 
 DEFAULT_CLIENT_ID = "muster-gmbh"
 DEFAULT_DATA_DIR = Path(__file__).resolve().parents[3] / "tests" / "fixtures"
@@ -268,6 +269,10 @@ def create_fake_datev(
             "accounting_records": [record],
         }
         state.sequences[f"{fiscal_year}:{sequence_id}"] = sequence
+        # The posting lists a credit note below zero, the way the booking history shows one
+        # (#37). An assumption about DATEVconnect until #2 settles it (#45).
+        is_vendor = account >= FIRST_VENDOR_ACCOUNT
+        credit_note = record.get("debit_credit_identifier") == ("S" if is_vendor else "H")
         state.postings.append(
             {
                 "account_number": account,
@@ -275,7 +280,7 @@ def create_fake_datev(
                 "document_field1": document,
                 "contra_account_number": contra,
                 "tax_key": record.get("tax_key", ""),
-                "amount": record["amount"],
+                "amount": f"-{gross}" if credit_note else record["amount"],
                 "posting_description": record.get("posting_description", ""),
             }
         )
