@@ -1554,7 +1554,7 @@ def test_a_booked_credit_note_with_no_invoice_of_its_vendor_in_the_run_stays_in_
     assert why_in(built, note) == "left:waits_for_invoice"
     assert case_of(app, note).status is CaseStatus.BOOKED
     with app.connect() as connection:
-        paid = connection.execute(
+        paid: int = connection.execute(
             text("select count(*) from payment_run_item where case_id = :id"), {"id": note}
         ).scalar_one()
     assert paid == 0
