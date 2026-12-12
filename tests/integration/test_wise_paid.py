@@ -71,7 +71,7 @@ def handed_over(app: Engine, vendor: str, standin: FastAPI) -> tuple[BuiltRun, i
         assert hand_over(app, wise, built).handed_over == 1
     mine = [d.case_id for d in built.taken if d.candidate.partner_account == vendor]
     with app.connect() as db:
-        kinds = dict(
+        kinds: dict[int, str] = dict(
             db.execute(
                 text("select id, kind::text from invoice_case where id = any(:c)"), {"c": mine}
             ).all()
@@ -153,7 +153,7 @@ def test_a_sent_transfer_marks_its_invoice_and_credit_note_paid(
             "as sent to the vendor"
         )
         with app.connect() as db:
-            moved = db.execute(
+            moved: str = db.execute(
                 text(
                     "select actor from audit_event where case_id = :c"
                     " and event_type = 'status_changed' and to_status = 'paid'"
@@ -241,15 +241,17 @@ def test_benjamin_puts_a_failed_invoice_back_in_the_pool(
     assert status_of(app, invoice) is S.IN_PAYMENT_RUN
     assert status_of(app, credit) is S.IN_PAYMENT_RUN
     with app.connect() as db:
-        runs = db.execute(
-            text(
-                "select distinct w.run_id from wise_payment w"
-                " join payment_transfer_case l on l.transfer_id = w.transfer_id"
-                " where l.case_id = :c and w.wise_transfer_id is not null"
-            ),
-            {"c": invoice},
-        ).scalars()
-        assert len(set(runs)) == 2
+        runs: list[int] = list(
+            db.execute(
+                text(
+                    "select distinct w.run_id from wise_payment w"
+                    " join payment_transfer_case l on l.transfer_id = w.transfer_id"
+                    " where l.case_id = :c and w.wise_transfer_id is not null"
+                ),
+                {"c": invoice},
+            ).scalars()
+        )
+    assert len(set(runs)) == 2
 
 
 def test_a_failed_invoice_cannot_be_rejected(app: Engine, vendor: str, standin: FastAPI) -> None:
@@ -377,7 +379,7 @@ def test_only_the_payment_run_job_records_a_wise_status(
 ) -> None:
     built, _, _, wise_id = handed_over(app, vendor, standin)
     with app.connect() as db:
-        payment_id = db.execute(
+        payment_id: int = db.execute(
             text("select id from wise_payment where wise_transfer_id = :t"), {"t": wise_id}
         ).scalar_one()
 
@@ -428,7 +430,7 @@ def test_no_status_is_recorded_for_a_run_not_handed_over(app: Engine, vendor: st
     built = a_run_ready(app, vendor)
     assert _record_plan(app, built.run_id, built.run.planned, frozenset({"EUR"}))
     with app.connect() as db:
-        payment_id = db.execute(
+        payment_id: int = db.execute(
             text("select id from wise_payment where run_id = :r limit 1"), {"r": built.run_id}
         ).scalar_one()
     with pytest.raises(CaseRuleBroken), unit_of_work(app, RUN_ACTOR) as db:
@@ -447,7 +449,7 @@ def test_no_status_is_recorded_for_a_run_not_handed_over(app: Engine, vendor: st
 )
 def test_the_job_and_the_database_sort_a_status_the_same_way(app: Engine, status: str) -> None:
     with app.connect() as db:
-        kind = db.execute(text("select wise_status_kind(:s)"), {"s": status}).scalar_one()
+        kind: str = db.execute(text("select wise_status_kind(:s)"), {"s": status}).scalar_one()
     assert kind == status_kind(status)
 
 
@@ -470,7 +472,7 @@ def test_sent_and_cancelled_against_the_wise_sandbox(app: Engine, vendor: str, e
     with WiseClient(SecretStr(token), profile, SANDBOX) as wise:
         assert hand_over(app, wise, built).handed_over == 1
         with app.connect() as db:
-            wise_id = db.execute(
+            wise_id: int = db.execute(
                 text("select wise_transfer_id from wise_payment where run_id = :r limit 1"),
                 {"r": built.run_id},
             ).scalar_one()

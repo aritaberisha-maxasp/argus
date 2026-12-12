@@ -170,6 +170,23 @@ def hand_over(app: Engine, run_id: int) -> None:
     hand_over_all(app, [run_id])
 
 
+def settle_wise_transfers(owner: Engine) -> None:
+    """Mark every transfer that other tests handed over as sent, so a sweep that reads Wise
+    transfer statuses (#51) does not ask its own stand in for transfers it never saw. The
+    owner writes the rows with the triggers off for this one statement: clean up only (the same
+    as the run clean up in tests/integration/test_wise_handover.py)."""
+    with owner.begin() as db:
+        db.execute(text("set local session_replication_role = replica"))
+        db.execute(
+            text(
+                "insert into wise_transfer_status (wise_payment_id, status, seen_at, seen_by)"
+                " select w.id, 'outgoing_payment_sent', clock_timestamp(), 'system:test-clean-up'"
+                " from wise_payment w where w.wise_transfer_id is not null"
+                "   and not wise_transfer_final(w.id)"
+            )
+        )
+
+
 def hand_over_all(app: Engine, run_ids: list[int] | None = None) -> None:
     if run_ids is None:
         with app.connect() as db:
