@@ -242,7 +242,7 @@ def test_datev_is_read_before_the_unit_of_work(app: Engine, vendor: str) -> None
     [
         (None, "DATEV has no vendor account"),
         ("no bank", "DATEV holds no IBAN for vendor account"),
-        (DatevUnavailable("down"), "DATEV did not answer"),
+        ("not valid", "that is not valid"),
     ],
 )
 def test_no_iban_takes_the_cases_out_and_into_the_queue(
@@ -251,7 +251,10 @@ def test_no_iban_takes_the_cases_out_and_into_the_queue(
     invoice = booked(app, vendor, due=DUE, gross_cents=10000)
     credit = booked(app, vendor, due=DUE, gross_cents=1000, kind=CREDIT)
     built = build(app, fresh_run())
-    found = account(vendor) if lookup == "no bank" else lookup
+    found = {
+        "no bank": account(vendor),
+        "not valid": account(vendor, ("DE00370400440532013000", "EUR")),  # wrong check digits
+    }.get(lookup, lookup)
 
     result = prepare(app, built, StubDatev({vendor: found}))
 
@@ -281,16 +284,42 @@ def test_no_iban_takes_the_cases_out_and_into_the_queue(
 
 
 def test_one_vendor_without_iban_leaves_the_others_alone(app: Engine, vendor: str) -> None:
+    """Code review of PR 233: a bad IBAN in DATEV fails neither the run nor the other vendors."""
     other = f"{int(vendor) + 1}"
     stopped = booked(app, vendor, due=DUE)
     paid = booked(app, other, due=DUE)
     built = build(app, fresh_run())
 
-    prepare(app, built, StubDatev({vendor: DatevUnavailable("down")}))
+    result = prepare(app, built, StubDatev({vendor: account(vendor, ("DE89-3704-0044", "EUR"))}))
 
+    assert result.failed == 0
     assert status_of(app, stopped) is S.EXCEPTION
     assert status_of(app, paid) is S.IN_PAYMENT_RUN
     assert [t["cases"] for t in transfers(app, built.run_id, other)] == [[paid]]
+
+
+def test_datev_not_answering_leaves_the_run_for_the_next_sweep(app: Engine, vendor: str) -> None:
+    """Code review of PR 233: a short DATEV outage never fills the exception queue."""
+    other = f"{int(vendor) + 1}"
+    waiting = booked(app, vendor, due=DUE)
+    paid = booked(app, other, due=DUE)
+    built = build(app, fresh_run())
+
+    result = prepare(app, built, StubDatev({vendor: DatevUnavailable("down")}))
+
+    assert result.failed == 0
+    assert status_of(app, waiting) is S.IN_PAYMENT_RUN
+    assert open_item(app, waiting) is not None
+    assert open_exceptions(app, waiting) == []
+    assert transfers(app, built.run_id, vendor) == []
+    assert [t["cases"] for t in transfers(app, built.run_id, other)] == [[paid]]
+
+    # DATEV answers again on the next sweep: the waiting vendor gets its transfer, the other
+    # vendor's transfer stays as it was.
+    (before,) = transfers(app, built.run_id, other)
+    prepare(app, built)
+    assert [t["cases"] for t in transfers(app, built.run_id, vendor)] == [[waiting]]
+    assert transfers(app, built.run_id, other) == [before]
 
 
 # --- AC: credit notes equal to or larger than the invoices ---

@@ -17,6 +17,7 @@ from argus.payments.transfers import (
     plan,
     reference_limit,
     shorten_reference,
+    valid_iban,
 )
 
 pytestmark = pytest.mark.req("PY-07", "BK-05", "VM-04")
@@ -165,7 +166,7 @@ def test_iban_choice() -> None:
     # One IBAN in the transfer's currency wins over others.
     assert iban_for(vendor((DE_IBAN, "EUR"), (GB_IBAN, "GBP")), "GBP") == GB_IBAN
     # Several and none in the currency: ARGUS does not guess.
-    assert iban_for(vendor((DE_IBAN, "EUR"), (GB_IBAN, "GBP")), "USD") is NoIban.SEVERAL_IBANS
+    assert iban_for(vendor((DE_IBAN, "EUR"), (GB_IBAN, "GBP")), "USD") is NoIban.SEVERAL_OTHER_IBANS
     assert iban_for(vendor((DE_IBAN, "EUR"), (OTHER_IBAN, "EUR")), "EUR") is NoIban.SEVERAL_IBANS
     assert iban_for(vendor(), "EUR") is NoIban.NO_IBAN
 
@@ -175,10 +176,11 @@ def test_iban_choice() -> None:
     [
         (None, NoIban.NO_VENDOR_ACCOUNT),
         (vendor(), NoIban.NO_IBAN),
-        (NoIban.DATEV_UNAVAILABLE, NoIban.DATEV_UNAVAILABLE),
+        (vendor(("DE00370400440532013000", "EUR")), NoIban.INVALID_IBAN),
+        (vendor(("DE89-3704-0044", "EUR")), NoIban.INVALID_IBAN),
     ],
 )
-def test_no_iban_means_no_transfer(lookup: Account | NoIban | None, why: NoIban) -> None:
+def test_no_iban_means_no_transfer(lookup: Account | None, why: NoIban) -> None:
     result = plan(
         [item(1, 100), item(2, 50, kind=CREDIT), item(3, 70, vendor_account="70002")],
         {"70001": lookup, "70002": vendor((OTHER_IBAN, "EUR"), number=70002)},
@@ -190,7 +192,34 @@ def test_no_iban_means_no_transfer(lookup: Account | NoIban | None, why: NoIban)
     assert [t.vendor for t in result.transfers] == ["70002"]  # the other vendor carries on
 
 
+def test_the_iban_check_digits() -> None:
+    for good in (DE_IBAN, GB_IBAN, OTHER_IBAN):
+        assert valid_iban(good)
+    assert not valid_iban("DE00370400440532013000")  # wrong check digits
+    assert not valid_iban("DE89370400440532013001")  # one digit mistyped
+    assert not valid_iban("DE89-3704-0044")
+    assert not valid_iban("")
+    assert iban_for(vendor(("DE00370400440532013000", "EUR")), "EUR") is NoIban.INVALID_IBAN
+
+
+def test_the_sentences_name_the_problem() -> None:
+    from datetime import date
+
+    from argus.payments.transfers import WithoutIban, no_iban_text
+
+    def said(why: NoIban) -> str:
+        return no_iban_text(WithoutIban("70001", "USD", why, ()), date(2031, 1, 15))
+
+    assert "more than one USD IBAN" in said(NoIban.SEVERAL_IBANS)
+    assert "more than one IBAN for vendor account 70001, none of them in USD" in said(
+        NoIban.SEVERAL_OTHER_IBANS
+    )
+    assert "IBAN for vendor account 70001 that is not valid" in said(NoIban.INVALID_IBAN)
+    assert "planned 15.01.2031" in said(NoIban.NO_IBAN)
+
+
 def test_a_vendor_not_read_from_datev_waits() -> None:
+    """DATEV did not answer for it: no transfer, no exception, the next pass asks again."""
     result = plan([item(1, 100)], {})
 
     assert result.transfers == [] and result.without_iban == []
