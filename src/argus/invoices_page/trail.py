@@ -42,7 +42,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import Connection, text
 
-from argus.cases.model import CaseStatus, ExceptionReason, Outcome
+from argus.cases.model import CaseKind, CaseStatus, ExceptionReason, Outcome
 from argus.invoices_page.views import STATUS_TEXT, CaseRow, case_row
 from argus.payments.run import LEFT_OUT_TEXT, TAKEN_TEXT
 from argus.payments.run_calendar import PaymentRunDate, RunKind
@@ -106,7 +106,7 @@ EVENT_TEXT: dict[str, str] = {
 REFUSAL_TEXT = {
     "period_closed": "the period is closed",
     "unknown_account": "it does not know the vendor or G/L account",
-    "duplicate_document_number": "it already holds the invoice number",
+    "duplicate_document_number": "it already holds the {what} number",
     "invalid": "it called the booking invalid",
     "no_voucher_link": "there was no voucher link",
 }
@@ -234,8 +234,9 @@ CHOICE_TEXT = {
 }
 
 
-def _payment_text(event_type: str, details: dict[str, Any]) -> str | None:
-    """A sentence for the payment run events (#47), or None to fall back to EVENT_TEXT."""
+def _payment_text(event_type: str, details: dict[str, Any], what: str) -> str | None:
+    """A sentence for the payment run events (#47), or None to fall back to EVENT_TEXT.
+    ``what`` is "invoice" or "credit note" (#45)."""
     if event_type == "payment_choice_made" and details.get("choice") in CHOICE_TEXT:
         return f"{details.get('name') or 'A person'} {CHOICE_TEXT[details['choice']]}"
     run = _run_text(details)
@@ -243,13 +244,13 @@ def _payment_text(event_type: str, details: dict[str, Any]) -> str | None:
         return None
     if event_type == "payment_run_case_added":
         why = TAKEN_TEXT.get(str(details.get("reason")))
-        return f"ARGUS took the invoice into {run}" + (f": {why}" if why else "")
+        return f"ARGUS took the {what} into {run}" + (f": {why}" if why else "")
     if event_type == "payment_run_case_left_out":
         why = LEFT_OUT_TEXT.get(str(details.get("why")))
-        return f"ARGUS left the invoice out of {run}" + (f": {why}" if why else "")
+        return f"ARGUS left the {what} out of {run}" + (f": {why}" if why else "")
     if event_type == "payment_run_case_removed":
         why = REMOVED_TEXT.get(str(details.get("why")))
-        return f"The invoice was taken out of {run}" + (f": {why}" if why else "")
+        return f"The {what} was taken out of {run}" + (f": {why}" if why else "")
     return None
 
 
@@ -265,8 +266,9 @@ def _euros(cents: int) -> str:
     return f"{whole:,}.{part:02d}"
 
 
-def _booking_text(event_type: str, details: dict[str, Any]) -> str | None:
-    """A sentence for the DATEV booking events (#41), or None to fall back to EVENT_TEXT."""
+def _booking_text(event_type: str, details: dict[str, Any], what: str) -> str | None:
+    """A sentence for the DATEV booking events (#41), or None to fall back to EVENT_TEXT.
+    ``what`` is "invoice" or "credit note" (#45)."""
     if event_type == "booked_in_datev" and details.get("reference"):
         how = ""
         if details.get("found_before_sending"):
@@ -278,22 +280,33 @@ def _booking_text(event_type: str, details: dict[str, Any]) -> str | None:
         gl = details.get("gl_account")
         key = f"tax key {details['tax_key']}" if details.get("tax_key") else "no tax key"
         return (
-            f"ARGUS sent the booking of invoice {details['document_number']} to DATEV: vendor "
+            f"ARGUS sent the booking of {what} {details['document_number']} to DATEV: vendor "
             f"account {details.get('vendor_account')}, G/L account {gl} with {key}"
         )
     if event_type == "datev_booking_refused" and details.get("refusal") in REFUSAL_TEXT:
-        return f"DATEV refused the booking: {REFUSAL_TEXT[details['refusal']]}"
+        return f"DATEV refused the booking: {REFUSAL_TEXT[details['refusal']].format(what=what)}"
     return None
 
 
-def describe(event_type: str, from_status: Any, to_status: Any, details: dict[str, Any]) -> str:
-    """One plain sentence for an event of the trail."""
-    if event_type.startswith("payment_") and (said := _payment_text(event_type, details)):
+def describe(
+    event_type: str,
+    from_status: Any,
+    to_status: Any,
+    details: dict[str, Any],
+    *,
+    credit_note: bool = False,
+) -> str:
+    """One plain sentence for an event of the trail. For a credit note the booking and payment
+    run sentences say "credit note", not "invoice" (#45)."""
+    what = "credit note" if credit_note else "invoice"
+    if event_type.startswith("payment_") and (said := _payment_text(event_type, details, what)):
         return said
     if event_type.startswith(("datev_booking_", "booked_in_datev")) and (
-        said := _booking_text(event_type, details)
+        said := _booking_text(event_type, details, what)
     ):
         return said
+    if event_type.startswith(("datev_booking_", "payment_run_case_")) and event_type in EVENT_TEXT:
+        return EVENT_TEXT[event_type].replace("invoice", what)
     if event_type == "account_proposed" and details.get("gl_account"):
         key = f"tax key {details['tax_key']}" if details.get("tax_key") else "no tax key"
         if not details.get("tax_key") and details.get("no_tax_key_confirmed"):
@@ -464,7 +477,13 @@ def case_trail(connection: Connection, case_id: int) -> CaseTrail | None:
                 chain_seq=r["chain_seq"],
                 occurred_at=r["occurred_at"],
                 event_type=r["event_type"],
-                what=describe(r["event_type"], r["from_status"], r["to_status"], details),
+                what=describe(
+                    r["event_type"],
+                    r["from_status"],
+                    r["to_status"],
+                    details,
+                    credit_note=case.kind is CaseKind.INCOMING_CREDIT_NOTE,
+                ),
                 actor_kind=r["actor_type"],
                 actor=r["actor"],
                 actor_name=_name_of(r["event_type"], r["actor_type"], r["actor"], details, names),
