@@ -96,6 +96,7 @@ CODES: dict[str, str] = {
     # payment run hand over to Wise (#50)
     "missed_hand_over_day": "the run was not handed over on its day",
     "read_back_differs": "the batch in Wise differs from what ARGUS handed over",
+    "sent_after_leaving_run": "Wise paid an invoice that had already left the run",
     "batch_not_completed": "a batch group in Wise is not completed yet",
     "summary_not_sent": "the summary did not reach Benjamin",
     "changed_since_summary": "the run changed after the summary was sent",

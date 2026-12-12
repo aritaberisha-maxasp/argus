@@ -17,6 +17,13 @@ outside any unit of work. Then, for each transfer whose status changed, in one u
 - **a status ARGUS does not know** is recorded and logged, never guessed: the cases stay as
   they are.
 
+Only the cases still in the transfer's run are moved. A case that left the run (removed in Wise
+after a hold, #47, or back in the pool) may be in a later run with a transfer of its own, so a
+late status of the old transfer leaves it alone. If Wise says the old transfer was **sent**,
+the vendor may be paid twice: the run goes to the exception queue
+(``payment_handover_failed``, problem ``sent_after_leaving_run``) so Benjamin checks the later
+run before he funds it (review of PR 238).
+
 Once Wise reports sent or failed, ARGUS stops reading that transfer. In shadow mode, or without
 Wise, nothing is read. A case that is not In payment run any more (for example held after the
 hand over and waiting in the exception queue, #47) is left alone; its trail still shows the
@@ -89,6 +96,7 @@ class PaidPass:
     paid: int = 0  # cases marked paid
     failed_cases: int = 0  # invoices to the exception queue, credit notes back to the pool
     unknown: int = 0  # transfers with a status ARGUS does not know
+    left_run: int = 0  # cases Wise paid after they had left the run
     failed: int = 0  # transfers ARGUS could not read or record
 
 
@@ -158,16 +166,26 @@ def _record(db: Connection, payment: Any, status: str, result: PaidPass) -> None
         return
     if kind == "waiting":
         return
-    cases = db.execute(
+    # Only the cases still in this transfer's run. A case that left it (removed in Wise after a
+    # hold, #47, or back in the pool) may sit in a later run with a transfer of its own, which
+    # this status says nothing about (review of PR 238).
+    rows = db.execute(
         text(
-            "select c.id, c.kind from wise_payment w"
+            "select c.id, c.kind, c.status::text as status, c.document_number,"
+            "       exists (select 1 from payment_run_item i where i.case_id = c.id"
+            "               and i.run_id = w.run_id and i.removed_at is null) as in_run"
+            " from wise_payment w"
             " join payment_transfer_case l on l.transfer_id = w.transfer_id"
             " join invoice_case c on c.id = l.case_id"
-            " where w.id = :p and c.status = 'in_payment_run'"
-            " order by c.id for update of c"
+            " where w.id = :p order by c.id for update of c"
         ),
         {"p": payment.id},
     ).all()
+    left = [r for r in rows if not r.in_run]
+    if kind == "sent" and left:
+        _sent_after_leaving(db, payment, left)
+        result.left_run += len(left)
+    cases = [r for r in rows if r.in_run and r.status == CaseStatus.IN_PAYMENT_RUN.value]
     for case in cases:
         if kind == "sent":
             move_case(db, case.id, expected=CaseStatus.IN_PAYMENT_RUN, to=CaseStatus.PAID)
@@ -189,3 +207,51 @@ def _record(db: Connection, payment: Any, status: str, result: PaidPass) -> None
                 },
             )
             result.failed_cases += 1
+
+
+def sent_after_leaving_text(wise_transfer_id: int, planned_on: date, numbers: list[str]) -> str:
+    which = ", ".join(numbers) if numbers else "of this transfer"
+    return (
+        f"Wise reports that transfer {wise_transfer_id} of the payment run planned"
+        f" {planned_on:%d.%m.%Y} was sent to the vendor, but invoice {which} had already left"
+        " that run (removed in Wise or put back in the pool). The vendor may be paid twice."
+        " Check in ARGUS where the invoice is now: if a later run holds it, remove its transfer"
+        " in Wise before you fund that batch, or hold the invoice if that run is not handed over"
+        " yet. Then end this exception."
+    )
+
+
+def _sent_after_leaving(db: Connection, payment: Any, left: list[Any]) -> None:
+    """Wise sent money for cases that are no longer in the run: Benjamin checks for a second
+    payment before anything else is funded. A run level exception, once per transfer."""
+    fingerprint = f"payment_handover:{payment.run_id}:sent_after_leaving:{payment.wise_transfer_id}"
+    if db.execute(
+        text(
+            "select 1 from exception_item where reason::text = 'payment_handover_failed'"
+            " and facts ->> 'fingerprint' = :fp"
+        ),
+        {"fp": fingerprint},
+    ).first():
+        return
+    open_exception(
+        db,
+        ExceptionReason.PAYMENT_HANDOVER_FAILED,
+        sent_after_leaving_text(
+            payment.wise_transfer_id,
+            payment.planned_on,
+            [r.document_number for r in left if r.document_number],
+        ),
+        facts={
+            "run_id": payment.run_id,
+            "fingerprint": fingerprint,
+            "problem": "sent_after_leaving_run",
+            "wise_transfer_id": payment.wise_transfer_id,
+            "case_ids": [r.id for r in left],
+        },
+    )
+    log.warning(
+        "Wise sent transfer %s for %s cases that had left payment run %s",
+        payment.wise_transfer_id,
+        len(left),
+        payment.run_id,
+    )

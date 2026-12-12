@@ -23,8 +23,9 @@ from argus.cases.model import Actor, CaseKind, ClosedReason, ExceptionReason, Ou
 from argus.cases.model import CaseStatus as S
 from argus.cases.store import CaseRuleBroken, move_case, resolve_exception, unit_of_work
 from argus.intake.mode import IntakeMode
-from argus.invoices_page.resolve import BACK_TO_POOL_AFTER_FAILED, choices_for
+from argus.invoices_page.resolve import BACK_TO_POOL_AFTER_FAILED, choices_for, resolve_from_page
 from argus.invoices_page.trail import describe
+from argus.payments.choices import PaymentChoice
 from argus.payments.handover import _record_plan
 from argus.payments.paid import FAILED, SENT, WAITING, PaidPass, status_kind, track_transfers
 from argus.payments.run import RUN_ACTOR, BuiltRun
@@ -36,6 +37,7 @@ from tests.integration.test_payment_run import (
     BENJAMIN,
     INTAKE,
     build,
+    choose,
     events,
     fresh_run,
     hand_over_all,
@@ -487,3 +489,79 @@ def test_sent_and_cancelled_against_the_wise_sandbox(app: Engine, vendor: str, e
         result = track_transfers(app, wise, runs=[built.run_id])
     assert result.failed == 0
     print(f"sandbox {end}: transfer {wise_id}, statuses {statuses(app, wise_id)}")
+
+
+# --- A late status of an old transfer, for a case that moved on to a later run (PR 238 review) ---
+
+
+def moved_to_a_later_run(
+    app: Engine, vendor: str, standin: FastAPI
+) -> tuple[BuiltRun, BuiltRun, int, int, int]:
+    """Run 1 hands invoice X over (Wise transfer A). Benjamin holds X after the hand over,
+    removes it in Wise, puts it back in the pool and lifts the hold. Run 2 hands X over again."""
+    built, invoice, credit, wise_a = handed_over(app, vendor, standin)
+    choose(app, invoice, PaymentChoice.HOLD, "Hold after hand over")
+    (exception,) = open_exceptions(app, invoice)
+    with unit_of_work(app, BENJAMIN) as db:
+        resolve_from_page(db, exception.id, Outcome.PUT_BACK_IN_POOL, "Removed in Wise")
+    choose(app, invoice, PaymentChoice.RELEASE, "Pay it in the next run")
+    later = build(app, fresh_run())
+    hand_over_all(app, [later.run_id])
+    assert status_of(app, invoice) is S.IN_PAYMENT_RUN
+    assert open_item(app, invoice).run_id == later.run_id
+    return built, later, invoice, credit, wise_a
+
+
+def run_exceptions(app: Engine, run_id: int) -> list[Any]:
+    with app.connect() as db:
+        return list(
+            db.execute(
+                text(
+                    "select detail, facts from exception_item"
+                    " where reason::text = 'payment_handover_failed' and resolved_at is null"
+                    "   and facts ->> 'run_id' = :r"
+                ),
+                {"r": str(run_id)},
+            ).all()
+        )
+
+
+def test_a_late_cancel_of_an_old_transfer_leaves_the_case_in_its_later_run(
+    app: Engine, vendor: str, standin: FastAPI
+) -> None:
+    built, later, invoice, credit, wise_a = moved_to_a_later_run(app, vendor, standin)
+    wise_says(standin, wise_a, "cancelled")
+
+    result = track(app, standin, built)
+
+    assert (result.changed, result.failed) == (1, 0)
+    assert status_of(app, invoice) is S.IN_PAYMENT_RUN
+    assert open_item(app, invoice).run_id == later.run_id
+    assert open_exceptions(app, invoice) == []
+    assert run_exceptions(app, built.run_id) == []
+    # The credit note stayed in run 1 with transfer A, so it goes back to the pool.
+    assert status_of(app, credit) is S.BOOKED
+
+
+def test_a_late_sent_of_an_old_transfer_warns_benjamin_of_a_second_payment(
+    app: Engine, vendor: str, standin: FastAPI
+) -> None:
+    built, later, invoice, credit, wise_a = moved_to_a_later_run(app, vendor, standin)
+    wise_says(standin, wise_a, SENT)
+
+    result = track(app, standin, built)
+
+    assert (result.changed, result.left_run, result.failed) == (1, 1, 0)
+    assert statuses(app, wise_a) == [SENT]  # recorded, not failing on every sweep
+    assert status_of(app, invoice) is S.IN_PAYMENT_RUN  # untouched in its later run
+    assert open_item(app, invoice).run_id == later.run_id
+    assert status_of(app, credit) is S.PAID  # still in run 1, paid by transfer A
+    (exception,) = run_exceptions(app, built.run_id)
+    assert "The vendor may be paid twice" in exception.detail
+    assert "RE-5001-1" in exception.detail
+    assert exception.facts["problem"] == "sent_after_leaving_run"
+    assert exception.facts["case_ids"] == [invoice]
+    assert exception.facts["wise_transfer_id"] == wise_a
+    # Once only: Wise has given its last word, nothing more is read.
+    assert track(app, standin, built).read == 0
+    assert len(run_exceptions(app, built.run_id)) == 1
