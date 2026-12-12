@@ -53,6 +53,7 @@
     transfer_to_remove: { label: "Remove in Wise", one: "Transfer to remove in Wise", many: "Transfers to remove in Wise", flag: true },
     tax_key_unconfirmed: { label: "No tax key?", one: "Blank tax key to confirm", many: "Blank tax keys to confirm" },
     wise_rate_missing: { label: "No Wise rate", one: "Invoice without Wise rate", many: "Invoices without Wise rate" },
+    vendor_iban_missing: { label: "No IBAN", one: "Invoice without IBAN in DATEV", many: "Invoices without IBAN in DATEV" },
   };
 
   function reasonInfo(reason, text) {
