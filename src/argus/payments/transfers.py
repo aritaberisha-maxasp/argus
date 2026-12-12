@@ -167,6 +167,7 @@ class PlannedTransfer:
     reference: str
     invoice_numbers: tuple[str, ...]
     items: tuple[Item, ...]
+    vendor_name: str | None = None  # as DATEV holds it, for the summary (#49)
 
 
 @dataclass(frozen=True)
@@ -184,6 +185,7 @@ class CreditExceeds:
     invoices_minor: int
     credits_minor: int
     items: tuple[Item, ...]
+    vendor_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -220,7 +222,14 @@ def plan(items: Iterable[Item], vendors: Mapping[str, VendorLookup]) -> Plan:
         credits_minor = -sum(i.signed_minor for i in credits)
         if credits_minor >= invoices_minor:
             result.credit_exceeds.append(
-                CreditExceeds(vendor, currency, invoices_minor, credits_minor, tuple(members))
+                CreditExceeds(
+                    vendor,
+                    currency,
+                    invoices_minor,
+                    credits_minor,
+                    tuple(members),
+                    vendor_name=_name(lookup),
+                )
             )
             continue
         numbers = tuple(i.shown_number for i in invoices)
@@ -233,9 +242,17 @@ def plan(items: Iterable[Item], vendors: Mapping[str, VendorLookup]) -> Plan:
                 reference=shorten_reference(numbers, reference_limit(currency)),
                 invoice_numbers=numbers,
                 items=tuple(members),
+                vendor_name=_name(lookup),
             )
         )
     return result
+
+
+def _name(vendor: Account | None) -> str | None:
+    """The vendor's name as DATEV holds it, cut to what the database keeps."""
+    if vendor is None or not vendor.name.strip():
+        return None
+    return vendor.name.strip()[:200]
 
 
 def no_iban_text(group: WithoutIban, planned_on: date) -> str:
@@ -380,15 +397,16 @@ def sync_run(
     for credit in wanted.credit_exceeds:
         db.execute(
             text(
-                "insert into payment_run_note (run_id, kind, vendor_account, currency,"
+                "insert into payment_run_note (run_id, kind, vendor_account, vendor_name, currency,"
                 " invoices_minor, credits_minor, case_ids)"
-                " values (:run, 'credit_exceeds_invoices', :vendor, :currency, :invoices,"
+                " values (:run, 'credit_exceeds_invoices', :vendor, :name, :currency, :invoices,"
                 " :credits, :cases)"
                 " on conflict (run_id, kind, vendor_account, currency) do nothing"
             ),
             {
                 "run": run_id,
                 "vendor": credit.vendor,
+                "name": credit.vendor_name,
                 "currency": credit.currency,
                 "invoices": credit.invoices_minor,
                 "credits": credit.credits_minor,
@@ -417,14 +435,16 @@ def sync_run(
             result.withdrawn += 1
         transfer_id = db.execute(
             text(
-                "insert into payment_transfer (run_id, vendor_account, currency, amount_minor,"
-                " iban, reference, invoice_numbers)"
-                " values (:run, :vendor, :currency, :amount, :iban, :reference, :numbers)"
+                "insert into payment_transfer (run_id, vendor_account, vendor_name, currency,"
+                " amount_minor, iban, reference, invoice_numbers)"
+                " values (:run, :vendor, :name, :currency, :amount, :iban, :reference,"
+                " :numbers)"
                 " returning id"
             ),
             {
                 "run": run_id,
                 "vendor": transfer.vendor,
+                "name": transfer.vendor_name,
                 "currency": transfer.currency,
                 "amount": transfer.amount_minor,
                 "iban": transfer.iban,

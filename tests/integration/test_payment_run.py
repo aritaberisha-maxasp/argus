@@ -24,6 +24,7 @@ from argus.auth import Role
 from argus.cases.model import Actor, CaseKind, ExceptionReason, Outcome
 from argus.cases.model import CaseStatus as S
 from argus.cases.store import CaseRuleBroken, unit_of_work
+from argus.datev.models import Account, BankAccount
 from argus.documents.store import MemoryDocumentStore
 from argus.invoices_page.resolve import open_case_exception, resolve_from_page
 from argus.invoices_page.trail import case_trail
@@ -33,6 +34,8 @@ from argus.payments.notices import send_stop_notices
 from argus.payments.pool import DIRECT_DEBIT_SQL
 from argus.payments.run import RUN_ACTOR, BuiltRun, build_due_run, run_after
 from argus.payments.run_calendar import PaymentRunDate, runs_in_month
+from argus.payments.summary import send_summaries
+from argus.payments.transfers import prepare_transfers
 from standins.entra.app import FakeEntra
 from tests.integration.approval_helpers import HELPER_APPROVER
 from tests.integration.test_case_store import new_case, status_of, walk
@@ -124,8 +127,43 @@ def choose(app: Engine, case_id: int, choice: PaymentChoice, reason: str = "Test
         return make_choice(db, case_id, choice, reason)
 
 
+class _AnyVendor:
+    """DATEV for the hand over helpers: every vendor holds the well known test IBAN."""
+
+    def get_vendor(self, number: int) -> Account:
+        return Account(
+            number=number,
+            name="Test Vendor GmbH",
+            bank_accounts=(BankAccount(iban="DE89370400440532013000", currency="EUR"),),
+        )
+
+
+class _Inbox:
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, str]] = []
+
+    def send_notice(self, subject: str, text: str) -> None:
+        self.sent.append((subject, text))
+
+
+def summary_sent(app: Engine, run_ids: list[int]) -> None:
+    """What the sweep does before a hand over: the transfers (#48), then the summary to Benjamin
+    (#49). Since 0033 the database hands a run to Wise only once its summary is sent."""
+    with app.connect() as db:
+        rows = db.execute(
+            text("select id, handover_on from payment_run where id = any(:ids)"),
+            {"ids": run_ids},
+        )
+        days = {r.id: r.handover_on for r in rows}
+    for run_id in run_ids:
+        prepare_transfers(app, _AnyVendor(), runs=[run_id])  # type: ignore[arg-type]
+        sent = send_summaries(app, _Inbox(), days[run_id], runs=[run_id])
+        assert sent.failed == 0
+
+
 def hand_over(app: Engine, run_id: int) -> None:
     """What #50 will do once the run is with Wise."""
+    summary_sent(app, [run_id])
     with unit_of_work(app, Actor.system("wise-handover")) as db:
         db.execute(
             text("update payment_run set handed_over_at = clock_timestamp() where id = :id"),
@@ -134,6 +172,11 @@ def hand_over(app: Engine, run_id: int) -> None:
 
 
 def hand_over_all(app: Engine) -> None:
+    with app.connect() as db:
+        open_runs: list[int] = list(
+            db.execute(text("select id from payment_run where handed_over_at is null")).scalars()
+        )
+    summary_sent(app, open_runs)
     with unit_of_work(app, Actor.system("wise-handover")) as db:
         db.execute(
             text(

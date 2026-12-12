@@ -54,6 +54,7 @@
     tax_key_unconfirmed: { label: "No tax key?", one: "Blank tax key to confirm", many: "Blank tax keys to confirm" },
     wise_rate_missing: { label: "No Wise rate", one: "Invoice without Wise rate", many: "Invoices without Wise rate" },
     vendor_iban_missing: { label: "No IBAN", one: "Invoice without IBAN in DATEV", many: "Invoices without IBAN in DATEV" },
+    payment_summary_not_sent: { label: "Run summary not sent", one: "Payment run without summary", many: "Payment runs without summary", flag: true },
   };
 
   function reasonInfo(reason, text) {
