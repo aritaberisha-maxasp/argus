@@ -1,5 +1,5 @@
-"""Book every approved incoming invoice and credit note in DATEV (#41, #45, BK-01, BK-02,
-BK-03, BK-05, BK-06, BK-07).
+"""Book every approved incoming invoice and credit note in DATEV (#41, #44, #45, BK-01, BK-02,
+BK-03, BK-04, BK-05, BK-06, BK-07).
 
 As soon as an invoice is approved, the next live sweep books it in DATEV through the gateway
 (ADR 0002): on the vendor account, to the G/L account and tax key of the case's current
@@ -59,8 +59,20 @@ gross in DATEV, before sending and after a lost answer. Once booked, a credit no
 payment pool, and the next run offsets it against an invoice of the same vendor (#47, #48).
 Texts for the exception queue say "credit note" for these cases.
 
-**Not yet.** Invoices and credit notes in another currency wait in Approved until #44 converts
-them to EUR. Nothing is sent for them, and nothing fails.
+**Another currency** (#44, BK-04). DATEV books in EUR. Right before booking an invoice or
+credit note in another currency, ARGUS reads the Wise rate of now (ADR 0004) and converts gross
+and VAT with :func:`argus.booking.currency.to_eur` (half up to cents; net is gross minus VAT).
+The attempt keeps the original currency, net, VAT and gross, the rate and its time, and the case
+trail shows them. The look before sending compares the EUR gross of this conversion; the lookup
+after a lost answer compares the EUR gross stored on the attempt, never a new conversion at a
+newer rate. The approval amount of #39 keeps the rate of the first approval, and the payment
+stays in the invoice's currency (#48).
+
+When Wise gives no rate (Wise down, a currency Wise does not know), nothing is sent and the case
+stays in Approved; the next sweep tries again. One working day after the case became Approved
+it goes to the exception queue (``wise_rate_missing``) with a sentence for Benjamin. ARGUS keeps
+trying on every sweep, ends that exception itself once Wise gives a rate, and books the case in
+the same pass. A person can only reject it from there. Shadow mode reads no rate.
 
 **One pass at a time.** An open attempt from a pass that is still waiting for DATEV looks the
 same as one left by a crash. Only the sweep calls ``book_approved``, and the sweep lock lets one
@@ -73,18 +85,21 @@ Logs name case and attempt IDs only (NF-03).
 import logging
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import Connection, Engine, text
 
-from argus.cases.model import Actor, CaseKind, CaseStatus, ExceptionReason
+from argus.booking.currency import WiseRate, rate_now, to_eur
+from argus.cases.model import Actor, CaseKind, CaseStatus, ExceptionReason, Outcome
 from argus.cases.money import from_cents, to_cents
 from argus.cases.store import (
     DuplicateRefused,
+    get_case,
     move_case,
     open_exception,
+    resolve_exception,
     unit_of_work,
 )
 from argus.datev.datevconnect import fiscal_year_id
@@ -98,8 +113,11 @@ from argus.datev.gateway import (
 )
 from argus.datev.models import Booking, BookingKind, Posting
 from argus.intake.accounts import ProposalSource, current_proposal
+from argus.intake.approvals import rate_missing_from
 from argus.intake.mode import is_live
 from argus.reading.text_rules import parse_amount
+from argus.wise.rates import RateSource
+from argus.working_days import berlin_date
 
 log = logging.getLogger("argus.booking")
 
@@ -173,15 +191,29 @@ def _posted_gross(kind: CaseKind | str, gross: Decimal) -> Decimal:
 
 
 @dataclass(frozen=True)
+class Original:
+    """An invoice or credit note in another currency than EUR, as its document shows it, and
+    the Wise rate it was converted at (#44). Amounts in cents with the case's sign."""
+
+    currency: str
+    net_minor: int
+    vat_minor: int
+    gross_minor: int
+    rate: WiseRate
+
+
+@dataclass(frozen=True)
 class Prepared:
     """A booking ready to send, with the proposal and decision it rests on. ``sign`` is the
     sign of the case's amounts, which ``datev_booking`` keeps (a credit note is mostly below
-    zero); the booking itself is always above zero (#45)."""
+    zero); the booking itself is always above zero (#45). ``original`` is set for a case in
+    another currency, which is booked converted to EUR (#44)."""
 
     booking: Booking
     proposal_id: int
     decision_id: int
     sign: int = 1
+    original: Original | None = None
 
 
 @dataclass(frozen=True)
@@ -232,10 +264,16 @@ def _booking_error(detail: str, problem: str, **facts: Any) -> Problem:
     return Problem(ExceptionReason.BOOKING_ERROR, detail, {"problem": problem, **facts})
 
 
-def prepare(connection: Connection, case_id: int) -> Prepared | Problem:
+def prepare(
+    connection: Connection, case_id: int, rate: WiseRate | None = None
+) -> Prepared | Problem:
     """What ARGUS would send to DATEV for this approved invoice or credit note, or why it
-    cannot. Reads only."""
+    cannot. Reads only. A case in another currency than EUR needs ``rate``, the Wise rate of
+    now, and is converted to EUR at it (#44)."""
     row = connection.execute(text(_CASE), {"id": case_id}).mappings().one()
+    currency = (row["currency"] or "").strip().upper()
+    if currency != "EUR" and (rate is None or rate.currency != currency):
+        raise ValueError(f"case {case_id} is in another currency and needs its Wise rate")
     fields: dict[str, Any] = row["fields"] or {}
     kind = CaseKind(row["kind"])
     credit_note = kind is CaseKind.INCOMING_CREDIT_NOTE
@@ -329,6 +367,14 @@ def prepare(connection: Connection, case_id: int) -> Prepared | Problem:
             vat_minor=vat,
             gross_minor=gross,
         )
+    original: Original | None = None
+    if rate is not None and currency != "EUR":
+        # As the document shows it, with the case's sign; net is gross minus VAT, so the three
+        # add up as the database wants them. Converted half up to cents (#44).
+        vat = sign * abs(vat)
+        original = Original(currency, gross - vat, vat, gross, rate)
+        converted = to_eur(vat, gross, rate.rate)
+        net, vat, gross = converted.net_minor, converted.vat_minor, converted.gross_minor
     if credit_note:
         net, vat, gross = abs(net), abs(vat), abs(gross)
     try:
@@ -346,6 +392,8 @@ def prepare(connection: Connection, case_id: int) -> Prepared | Problem:
             due_date=_day(_value(fields, "due_date")),
             voucher_link=link,
             description=(_value(fields, "issuer_name") or "")[:DESCRIPTION_MAX],
+            original_currency=original.currency if original else None,
+            original_gross=from_cents(abs(original.gross_minor)) if original else None,
         )
     except (ValueError, TypeError):
         # The document number is too long for DATEV, or a value is out of range. No values in
@@ -358,7 +406,7 @@ def prepare(connection: Connection, case_id: int) -> Prepared | Problem:
             "invoice number, and the amounts must be above zero. Nothing was sent to DATEV.",
             "not_bookable",
         )
-    return Prepared(booking, proposal.id, decision.id, sign)
+    return Prepared(booking, proposal.id, decision.id, sign, original)
 
 
 def _confirmed_in_queue(connection: Connection, case_id: int, proposal_id: int) -> bool:
@@ -400,7 +448,9 @@ class BookingPass:
     stopped: int = 0  # not sent, the case is in the exception queue (see Problem)
     not_sent: int = 0  # DATEV did not answer or does not hold it; the next pass sends it
     unclear: int = 0  # after a lost answer DATEV holds another amount; exception queue
-    waiting: int = 0  # another currency than EUR, until #44 converts it
+    waiting: int = 0  # another currency than EUR and no Wise rate yet; the next pass retries
+    rate_flagged: int = 0  # no Wise rate for a working day, now in the exception queue
+    rate_unflagged: int = 0  # Wise gave a rate again, ARGUS ended its own exception
     found_before_sending: int = 0  # DATEV held it already, nothing sent (also counted in booked)
     failed: int = 0
 
@@ -412,6 +462,8 @@ class _Work:
     currency: str | None
     open_attempt: int | None  # sent, no answer recorded
     booked_attempt: str | None  # the reference of a booked attempt
+    approved_at: datetime | None = None  # when the case last became Approved
+    rate_exception: int | None = None  # an open wise_rate_missing exception of this job (#44)
 
 
 def _work(connection: Connection, cases: Collection[int] | None) -> list[_Work]:
@@ -423,9 +475,22 @@ def _work(connection: Connection, cases: Collection[int] | None) -> list[_Work]:
                    (select b.id from datev_booking b
                     where b.case_id = c.id and b.outcome is null) as open_attempt,
                    (select b.reference from datev_booking b
-                    where b.case_id = c.id and b.outcome = 'booked') as booked_attempt
+                    where b.case_id = c.id and b.outcome = 'booked') as booked_attempt,
+                   (select max(e.occurred_at) from audit_event e
+                    where e.case_id = c.id and e.event_type = 'status_changed'
+                      and e.to_status = 'approved') as approved_at,
+                   (select x.id from exception_item x
+                    where x.case_id = c.id and x.reason::text = 'wise_rate_missing'
+                      and x.resolved_at is null) as rate_exception
             from invoice_case c
-            where c.status = 'approved'
+            where (c.status = 'approved'
+                   -- Waiting for the Wise rate in the exception queue (#44): the pass ends
+                   -- the exception itself once Wise gives a rate.
+                   or (c.status = 'exception' and c.resume_status = 'approved'
+                       and exists (select 1 from exception_item x
+                                   where x.case_id = c.id
+                                     and x.reason::text = 'wise_rate_missing'
+                                     and x.resolved_at is null)))
               and c.kind in ('incoming_invoice', 'incoming_credit_note')
               and (cast(:only as bigint[]) is null or c.id = any(cast(:only as bigint[])))
             order by c.id
@@ -437,9 +502,11 @@ def _work(connection: Connection, cases: Collection[int] | None) -> list[_Work]:
         _Work(
             case_id=r.id,
             kind=CaseKind(r.kind),
-            currency=r.currency.strip() if r.currency else None,
+            currency=r.currency.strip().upper() if r.currency else None,
             open_attempt=r.open_attempt,
             booked_attempt=r.booked_attempt,
+            approved_at=r.approved_at,
+            rate_exception=r.rate_exception,
         )
         for r in rows
     ]
@@ -452,17 +519,20 @@ def book_approved(
     cases: Collection[int] | None = None,
     live: Callable[[Engine], bool] = is_live,
     today: Callable[[], date] = date.today,
+    rates: RateSource | None = None,
+    now: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> BookingPass:
-    """Book every approved incoming invoice and credit note once (#41, #45). Runs at the end of
-    every live sweep,
-    after the approval requests. A case that fails is logged and retried by the next pass.
-    ``cases`` limits the pass to these case IDs (tests share one database)."""
+    """Book every approved incoming invoice and credit note once (#41, #44, #45). Runs at the
+    end of every live sweep, after the approval requests. A case that fails is logged and
+    retried by the next pass. ``cases`` limits the pass to these case IDs (tests share one
+    database). ``rates`` reads the Wise rate for a case in another currency than EUR; without
+    it such cases wait (#44)."""
     result = BookingPass()
     with engine.connect() as connection:
         work = _work(connection, cases)
     for item in work:
         try:
-            _book_one(engine, datev, item, result, live, today)
+            _book_one(engine, datev, item, result, live, today, rates, now)
         except Exception:
             # The case ID only (NF-03).
             log.exception("Booking case %s failed, the next sweep retries", item.case_id)
@@ -470,8 +540,8 @@ def book_approved(
     if work:
         log.info(
             "DATEV booking: %d booked (%d found after a lost answer, %d found before sending),"
-            " %d refused, %d stopped before sending, %d not sent, %d unclear, %d waiting,"
-            " %d failed",
+            " %d refused, %d stopped before sending, %d not sent, %d unclear, %d waiting for a"
+            " Wise rate (%d sent to the exception queue, %d back from it), %d failed",
             result.booked,
             result.found_by_lookup - result.found_before_sending,
             result.found_before_sending,
@@ -480,6 +550,8 @@ def book_approved(
             result.not_sent,
             result.unclear,
             result.waiting,
+            result.rate_flagged,
+            result.rate_unflagged,
             result.failed,
         )
     return result
@@ -492,6 +564,8 @@ def _book_one(
     result: BookingPass,
     live: Callable[[Engine], bool],
     today: Callable[[], date],
+    rates: RateSource | None = None,
+    now: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> None:
     if item.booked_attempt is not None:
         # DATEV booked it, but the case was elsewhere when the answer came in.
@@ -502,11 +576,19 @@ def _book_one(
     if item.open_attempt is not None:
         _look_up(engine, datev, item.open_attempt, result)
         return
+    rate: WiseRate | None = None
     if item.currency != "EUR":
-        result.waiting += 1
-        return
+        if not live(engine):
+            # Shadow mode reads no rate and sends nothing (#44).
+            log.info("Case %s not booked, ARGUS runs in shadow mode", item.case_id)
+            return
+        rate = _read_rate(engine, item, result, rates, now)
+        if rate is None:
+            return
+        if item.rate_exception is not None and not _rate_came(engine, item, result):
+            return
     with engine.connect() as connection:
-        prepared = prepare(connection, item.case_id)
+        prepared = prepare(connection, item.case_id, rate)
     if isinstance(prepared, Problem):
         with unit_of_work(engine, BOOKING_ACTOR) as db:
             open_exception(
@@ -524,6 +606,93 @@ def _book_one(
     if attempt is None:
         return  # another worker started it first
     _send(engine, datev, attempt, prepared.booking, result)
+
+
+def _read_rate(
+    engine: Engine,
+    item: _Work,
+    result: BookingPass,
+    rates: RateSource | None,
+    now: Callable[[], datetime],
+) -> WiseRate | None:
+    """The Wise rate of now for a case in another currency, or None: the case waits, and after
+    a working day goes to the exception queue (#44)."""
+    currency = item.currency or ""
+    if rates is None:
+        log.info("Case %s waits for the Wise rate, Wise is not set", item.case_id)
+    else:
+        try:
+            return rate_now(rates, currency, now)
+        except Exception:
+            # Never a guessed rate: the case waits and the next sweep tries again.
+            log.warning("Wise rate for case %s not read, the next sweep retries", item.case_id)
+    result.waiting += 1
+    _flag_if_due(engine, item, result, now())
+    return None
+
+
+def _flag_if_due(engine: Engine, item: _Work, result: BookingPass, at: datetime) -> None:
+    """Send an approved case to the exception queue once Wise has given no rate for a working
+    day since it became Approved (#44). The database allows one such exception per case."""
+    if item.rate_exception is not None or item.approved_at is None:
+        return
+    if at < rate_missing_from(item.approved_at):
+        return
+    what = _what(item.kind)
+    day = berlin_date(item.approved_at)
+    try:
+        with unit_of_work(engine, BOOKING_ACTOR) as db:
+            db.execute(
+                text("select id from invoice_case where id = :id for update"),
+                {"id": item.case_id},
+            )
+            if get_case(db, item.case_id).status is not CaseStatus.APPROVED:
+                return  # moved on since the work was listed
+            open_exception(
+                db,
+                ExceptionReason.WISE_RATE_MISSING,
+                f"ARGUS could not read the Wise rate for this {what} in {item.currency} since "
+                f"it was approved on {day.strftime('%d.%m.%Y')}. Without it ARGUS cannot book "
+                f"the {what} in EUR in DATEV. Nothing was sent to DATEV. ARGUS keeps trying on "
+                "every sweep and books it by itself once it has the rate. If this stays, ask the "
+                f"admin to check the Wise connection and whether Wise knows {item.currency}. "
+                + _reject_only(item.kind),
+                case_id=item.case_id,
+                facts={"currency": item.currency, "approved_on": day.isoformat()},
+            )
+        result.rate_flagged += 1
+        log.info(
+            "Case %s has no Wise rate for a working day, now in the exception queue", item.case_id
+        )
+    except Exception:
+        log.exception("Missing Wise rate for case %s not queued, next sweep retries", item.case_id)
+        result.failed += 1
+
+
+def _rate_came(engine: Engine, item: _Work, result: BookingPass) -> bool:
+    """Wise gave a rate again for a case waiting in the exception queue: end ARGUS's own
+    exception (#44). True when the case is back in Approved and can be booked now."""
+    exception_id = item.rate_exception
+    if exception_id is None:
+        return True
+    with unit_of_work(engine, BOOKING_ACTOR) as db:
+        db.execute(
+            text("select id from invoice_case where id = :id for update"), {"id": item.case_id}
+        )
+        open_now: bool = db.execute(
+            text("select resolved_at is null from exception_item where id = :id"),
+            {"id": exception_id},
+        ).scalar_one()
+        if not open_now:
+            return False  # a person rejected it since the work was listed
+        resolve_exception(
+            db,
+            exception_id,
+            Outcome.RETRIED,
+            resolution="ARGUS read the Wise rate and carried on with the booking.",
+        )
+        result.rate_unflagged += 1
+        return get_case(db, item.case_id).status is CaseStatus.APPROVED
 
 
 def _held_by_datev(
@@ -599,10 +768,14 @@ def _record_found(engine: Engine, case_id: int, prepared: Prepared, reference: s
                                                gl_account, tax_key, document_number,
                                                document_date, net_minor, vat_minor, gross_minor,
                                                due_date, voucher_link, outcome, reference,
-                                               found_by_lookup, found_before_sending)
+                                               found_by_lookup, found_before_sending,
+                                               original_currency, original_net_minor,
+                                               original_vat_minor, original_gross_minor,
+                                               wise_rate, wise_rate_time)
                     values (:case_id, :proposal_id, :decision_id, :vendor, :gl, :tax_key,
                             :number, :day, :net, :vat, :gross, :due, :voucher, 'booked',
-                            :reference, true, true)
+                            :reference, true, true, :original_currency, :original_net,
+                            :original_vat, :original_gross, :wise_rate, :wise_rate_time)
                     """
                 ),
                 {**_attempt_values(case_id, prepared), "reference": reference},
@@ -619,6 +792,7 @@ def _attempt_values(case_id: int, prepared: Prepared) -> dict[str, Any]:
     zero there (#45)."""
     booking = prepared.booking
     sign = prepared.sign
+    original = prepared.original
     return {
         "case_id": case_id,
         "proposal_id": prepared.proposal_id,
@@ -633,6 +807,12 @@ def _attempt_values(case_id: int, prepared: Prepared) -> dict[str, Any]:
         "gross": sign * to_cents(booking.gross),
         "due": booking.due_date,
         "voucher": booking.voucher_link,
+        "original_currency": original.currency if original else None,
+        "original_net": original.net_minor if original else None,
+        "original_vat": original.vat_minor if original else None,
+        "original_gross": original.gross_minor if original else None,
+        "wise_rate": original.rate.rate if original else None,
+        "wise_rate_time": original.rate.at if original else None,
     }
 
 
@@ -647,9 +827,13 @@ def _start(engine: Engine, case_id: int, prepared: Prepared) -> int | None:
                     insert into datev_booking (case_id, proposal_id, decision_id, vendor_account,
                                                gl_account, tax_key, document_number,
                                                document_date, net_minor, vat_minor, gross_minor,
-                                               due_date, voucher_link)
+                                               due_date, voucher_link, original_currency,
+                                               original_net_minor, original_vat_minor,
+                                               original_gross_minor, wise_rate, wise_rate_time)
                     values (:case_id, :proposal_id, :decision_id, :vendor, :gl, :tax_key,
-                            :number, :day, :net, :vat, :gross, :due, :voucher)
+                            :number, :day, :net, :vat, :gross, :due, :voucher,
+                            :original_currency, :original_net, :original_vat, :original_gross,
+                            :wise_rate, :wise_rate_time)
                     returning id
                     """
                 ),

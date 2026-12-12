@@ -266,6 +266,25 @@ def _euros(cents: int) -> str:
     return f"{whole:,}.{part:02d}"
 
 
+def _conversion(details: dict[str, Any]) -> str:
+    """How a booking in another currency was converted to EUR (#44), or nothing."""
+    currency = details.get("original_currency")
+    if not currency or details.get("gross_minor") is None:
+        return ""
+    when = ""
+    if details.get("wise_rate_time"):
+        try:
+            at = datetime.fromisoformat(str(details["wise_rate_time"])).astimezone(BERLIN)
+            when = f" of {at.strftime('%d.%m.%Y %H:%M')}"
+        except ValueError:
+            when = ""
+    return (
+        f", EUR {_euros(int(details['gross_minor']))} converted from {currency} "
+        f"{_euros(int(details.get('original_gross_minor') or 0))} at the Wise rate "
+        f"{details.get('wise_rate')}{when}"
+    )
+
+
 def _booking_text(event_type: str, details: dict[str, Any], what: str) -> str | None:
     """A sentence for the DATEV booking events (#41), or None to fall back to EVENT_TEXT.
     ``what`` is "invoice" or "credit note" (#45)."""
@@ -275,13 +294,17 @@ def _booking_text(event_type: str, details: dict[str, Any], what: str) -> str | 
             how = ", found in DATEV before sending, so nothing was sent"
         elif details.get("found_by_lookup"):
             how = ", found in DATEV after the answer got lost"
-        return f"DATEV confirmed the booking with reference {details['reference']}{how}"
+        return (
+            f"DATEV confirmed the booking with reference {details['reference']}{how}"
+            f"{_conversion(details)}"
+        )
     if event_type == "datev_booking_sent" and details.get("document_number"):
         gl = details.get("gl_account")
         key = f"tax key {details['tax_key']}" if details.get("tax_key") else "no tax key"
         return (
             f"ARGUS sent the booking of {what} {details['document_number']} to DATEV: vendor "
             f"account {details.get('vendor_account')}, G/L account {gl} with {key}"
+            f"{_conversion(details)}"
         )
     if event_type == "datev_booking_refused" and details.get("refusal") in REFUSAL_TEXT:
         return f"DATEV refused the booking: {REFUSAL_TEXT[details['refusal']].format(what=what)}"
