@@ -19,7 +19,8 @@ back in time (PY-10) or check the batch in Wise against it before funding.
 - **Shadow mode**: the summary is still sent, with "Shadow mode: nothing will be handed to
   Wise" at the top, the same as the daily digest (Arita, 16 Nov on #61).
 - **Not sent by the end of the hand over day**: the run goes to the exception queue
-  (``payment_summary_not_sent``), once per run, and nothing goes to Wise.
+  (``payment_summary_not_sent``), once per run, and nothing goes to Wise. The run then goes
+  back to the pool (#50).
 - **The mail** goes through the notice call the sweep already has (#56, #168): one plain text
   email to the reminder address (``ARGUS_REMINDER_FORWARD_TO``, Benjamin). No new Graph call.
   Without that address the summary waits.
@@ -204,7 +205,7 @@ def _number(number: str | None, case_id: int) -> str:
 _DUE = """
     select r.id, r.planned_on, r.handover_on, s.status
     from payment_run r left join payment_run_summary s on s.run_id = r.id
-    where r.handed_over_at is null and r.handover_on <= :today
+    where r.handed_over_at is null and r.released_at is null and r.handover_on <= :today
       and (s.status is null or s.status <> 'sent')
     order by r.id
 """
@@ -401,8 +402,8 @@ def _not_sent_text(planned_on: date, handover_on: date, status: str | None) -> s
     return (
         f"The summary of the payment run planned {planned_on:%d.%m.%Y} was not sent to Benjamin"
         f" by the end of its hand over day ({handover_on:%d.%m.%Y}). {why} Nothing of this run"
-        " goes to Wise without it. Check the run and decide what to do with its invoices,"
-        " then end this exception."
+        " went to Wise. Its invoices go back to the payment pool, and the next run takes them."
+        " Check why the summary did not go out, then end this exception."
     )
 
 

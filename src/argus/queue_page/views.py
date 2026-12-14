@@ -27,6 +27,7 @@ from argus.cases.store import list_open_exceptions
 from argus.intake.corrections import FIELDS
 from argus.intake.email_text import body_of
 from argus.queue_page.facts import fact_lines
+from argus.queue_page.run_endings import RUN_LEVEL
 from argus.working_days import working_days_between
 
 # Plain words for each reason, for Benjamin. A test checks every reason has one.
@@ -66,6 +67,7 @@ REASON_TEXT: dict[ExceptionReason, str] = {
     ExceptionReason.PAYMENT_SUMMARY_NOT_SENT: (
         "The payment run summary did not reach Benjamin on its hand over day"
     ),
+    ExceptionReason.PAYMENT_HANDOVER_FAILED: "The payment run did not go to Wise as planned",
 }
 
 
@@ -133,6 +135,8 @@ class ExceptionDetail:
     # The approver's question, who asked and when, for an approver question (#192). The person
     # answers it here, or rejects the invoice.
     approver_query: dict[str, Any] | None = None
+    # A payment run exception: finance ends it here as checked, with a comment (#50).
+    run_endable: bool = False
 
 
 @dataclass(frozen=True)
@@ -293,6 +297,7 @@ def open_exception_detail(connection: Connection, exception_id: int) -> Exceptio
         account_enterable=reason is ExceptionReason.NO_ACCOUNT_PROPOSAL and case is not None,
         fact_lines=fact_lines(row["facts"]),
         approver_query=asked,
+        run_endable=reason in RUN_LEVEL and case is None,
     )
 
 

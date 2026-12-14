@@ -59,6 +59,8 @@ LABELS: dict[str, str] = {
     "duplicate_of": "Duplicate of case",
     "currency": "Currency",
     "first_approval_on": "First approval on",  # missing Wise rate (#211)
+    "run_id": "Payment run",  # payment run summary and hand over (#49, #50)
+    "summary": "Summary",
     "period": "Statement month",
     "differences": "Differences",
     "reason": "Why",
@@ -91,6 +93,14 @@ CODES: dict[str, str] = {
     "kosit_validation": "e-invoice rules (KoSIT)",
     "ustg14": "§14 UStG",
     "ustdv33": "§33 UStDV",
+    # payment run hand over to Wise (#50)
+    "missed_hand_over_day": "the run was not handed over on its day",
+    "read_back_differs": "the batch in Wise differs from what ARGUS handed over",
+    "batch_not_completed": "a batch group in Wise is not completed yet",
+    "summary_not_sent": "the summary did not reach Benjamin",
+    "changed_since_summary": "the run changed after the summary was sent",
+    "wise_not_set": "Wise is not set up for ARGUS",
+    "wise_failed": "Wise did not take the hand over",
     # payment reminder forwards
     "draft_gone": "the saved forward is gone",
     "draft_changed": "the saved forward was changed",

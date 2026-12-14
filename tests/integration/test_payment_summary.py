@@ -31,6 +31,7 @@ from tests.integration.test_payment_run import (
     build,
     choose,
     fresh_run,
+    hand_over,
 )
 from tests.integration.test_payment_transfers import (
     CREDIT,
@@ -63,7 +64,7 @@ def no_run_left_open(owner: Engine) -> Iterator[None]:
         db.execute(
             text(
                 "update payment_run set handed_over_at = clock_timestamp()"
-                " where id > :before and handed_over_at is null"
+                " where id > :before and handed_over_at is null and released_at is null"
             ),
             {"before": before},
         )
@@ -325,7 +326,10 @@ def test_the_database_hands_a_run_to_wise_only_after_its_summary(app: Engine, ve
         hand_over_now(app, built.run_id)
 
     send(app, built, Notes())
-    hand_over_now(app, built.run_id)
+    # Since 0034 only the payment run job hands a run over, once its transfers are in Wise.
+    with pytest.raises(CaseRuleBroken, match="payment run job"):
+        hand_over_now(app, built.run_id)
+    hand_over(app, built.run_id)
 
 
 def test_without_the_reminder_address_the_summary_waits(app: Engine, vendor: str) -> None:

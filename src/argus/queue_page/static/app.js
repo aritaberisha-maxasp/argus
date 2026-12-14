@@ -55,6 +55,7 @@
     wise_rate_missing: { label: "No Wise rate", one: "Invoice without Wise rate", many: "Invoices without Wise rate" },
     vendor_iban_missing: { label: "No IBAN", one: "Invoice without IBAN in DATEV", many: "Invoices without IBAN in DATEV" },
     payment_summary_not_sent: { label: "Run summary not sent", one: "Payment run without summary", many: "Payment runs without summary", flag: true },
+    payment_handover_failed: { label: "Run not handed to Wise", one: "Payment run not handed over", many: "Payment runs not handed over", flag: true },
   };
 
   function reasonInfo(reason, text) {
@@ -673,6 +674,7 @@
     if (x.correctable) parts.push(correction(x));
     if (x.account_enterable) parts.push(accountEntry(x));
     if (x.approver_query) parts.push(approverQuestion(x));
+    if (x.run_endable) parts.push(runChecked(x));
 
     if (x.email_id !== null) {
       const email = x.email
@@ -949,6 +951,56 @@
     form.addEventListener("submit", (event) => { event.preventDefault(); go("answer"); });
     reject.addEventListener("click", () => go("reject"));
     return block("The approver's question", intro, quote, form);
+  }
+
+  // --- ending a payment run exception (#50) -----------------------------------------------
+
+  // The summary did not reach Benjamin, or the run did not go to Wise as planned. ARGUS has
+  // done what it can; finance says it was checked and closes it with a comment.
+  function runChecked(x) {
+    const form = el("form", null, "correction");
+    const note = el("textarea");
+    note.id = "run-checked-text";
+    note.required = true;
+    note.maxLength = 500;
+    note.className = "reason";
+    const label = el("label", "What you checked (kept for ten years, so no personal details)");
+    label.htmlFor = note.id;
+    const row = el("p", null, "field");
+    row.append(label, note);
+    const done = el("button", "Checked, close", "button primary");
+    done.type = "submit";
+    const result = el("p");
+    result.setAttribute("role", "status");
+    const actions = el("div", null, "actions");
+    actions.append(done);
+    form.append(row, actions, result);
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (trimReason(note.value).length < 3) {
+        result.className = "problem";
+        result.textContent = "Write a comment of at least 3 characters.";
+        note.focus();
+        return;
+      }
+      done.disabled = true;
+      result.className = "muted";
+      result.textContent = "Saving…";
+      try {
+        await send(state.token, "/exceptions/" + encodeURIComponent(x.exception_id) + "/run-checked",
+          { comment: note.value });
+        const back = el("a", "Back to all open exceptions");
+        back.href = "/queue";
+        const closed = el("p", "Closed. Nothing else changes for the payment run. ");
+        closed.append(back);
+        form.replaceWith(closed);
+      } catch (e) {
+        result.className = "problem";
+        result.textContent = e.message;
+        done.disabled = false;
+      }
+    });
+    return block("Close this exception", el("p", "Only finance can close it.", "muted"), form);
   }
 
   function sourceLink() {

@@ -573,6 +573,7 @@ def test_the_sweep_step_prepares_the_transfers_and_calls_nothing_outside(
     def refuse(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError("the payment transfers must not call out")
 
+    hand_over_all(app)  # no run of another test stays open for this sweep to release (#50)
     monkeypatch.setattr(httpx.Client, "send", refuse)
     monkeypatch.setattr(httpx.AsyncClient, "send", refuse)
     case_id = booked(app, vendor, due=DUE, gross_cents=4200)
@@ -587,6 +588,7 @@ def test_the_sweep_step_prepares_the_transfers_and_calls_nothing_outside(
 
 
 def test_without_datev_the_sweep_prepares_no_transfer(app: Engine, vendor: str) -> None:
+    hand_over_all(app)  # no run of another test stays open for this sweep to release (#50)
     booked(app, vendor, due=DUE)
     run = fresh_run()
 

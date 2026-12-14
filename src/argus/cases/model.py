@@ -94,6 +94,9 @@ class ExceptionReason(StrEnum):
     # The summary of a payment run did not reach Benjamin by the end of its hand over day, so
     # nothing of the run goes to Wise. It belongs to the run, not to a case (#49).
     PAYMENT_SUMMARY_NOT_SENT = "payment_summary_not_sent"
+    # A payment run was not handed over to Wise on its hand over day and went back to the pool,
+    # or Wise did not take it the way ARGUS handed it over. It belongs to the run (#50).
+    PAYMENT_HANDOVER_FAILED = "payment_handover_failed"
 
 
 class Outcome(StrEnum):
