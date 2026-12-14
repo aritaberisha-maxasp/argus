@@ -26,7 +26,13 @@ from argus.wise import WiseCallRefused
 from argus.working_days import working_day_on_or_before
 from standins.wise.app import create_app
 from tests.integration.conftest import live  # noqa: F401  the fixture
-from tests.integration.test_payment_run import Notes, build, fresh_run, hand_over_all
+from tests.integration.test_payment_run import (
+    Notes,
+    build,
+    fresh_run,
+    hand_over_all,
+    settle_wise_transfers,
+)
 from tests.integration.test_payment_run import booked as booked_case
 from tests.integration.test_payment_transfers import (
     CREDIT,
@@ -88,6 +94,7 @@ def test_the_run_on_the_15th_hands_wise_one_batch_per_currency_with_the_right_tr
     funding or release call reaches Wise (#46 to #50)."""
     hand_over_all(app)  # the runs other tests left open
     hand_over_all(app, [build(app, fresh_run()).run_id])  # and what they left in the pool
+    settle_wise_transfers(owner)  # their transfers are not in this test's Wise stand in
     sunday = date(2082, 11, 15)
     friday = date(2082, 11, 13)
     assert working_day_on_or_before(sunday) == friday

@@ -253,7 +253,9 @@ def test_every_reason_has_safe_endings(reason: ExceptionReason) -> None:
                         Outcome.REJECTED,
                     }
                 if reason is ExceptionReason.PAYMENT_FAILED:
-                    assert outcomes == []
+                    # Back to the pool only (#51); a case that was in a run never closes.
+                    assert outcomes == [Outcome.PUT_BACK_IN_POOL]
+                    assert offered[0].case_to is CaseStatus.BOOKED
                 assert Outcome.DATA_CORRECTED not in outcomes  # only through a correction
 
 
