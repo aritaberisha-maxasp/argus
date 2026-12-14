@@ -14,4 +14,4 @@
 
 **You never**
 - Approve something you are unsure about. Ask on the PR, and label it `needs-arita` if it is a business decision.
-- Merge.
+- Merge. Only the merge thread merges (see [Merging](../../process/workflow.md#merging)).
