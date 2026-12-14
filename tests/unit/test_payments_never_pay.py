@@ -36,6 +36,7 @@ def test_no_payment_module_reaches_wise() -> None:
         "choices.py",
         "notices.py",
         "transfers.py",
+        "summary.py",
     }
     for path in modules:
         reaching = {

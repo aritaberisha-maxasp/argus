@@ -1,5 +1,5 @@
 """The payment step of the sweep (#47): build the run on its hand over day, prepare its
-transfers (#48), send stop notices.
+transfers (#48), send Benjamin its summary (#49), send stop notices.
 
 The issue left it to the architect whether the daily job is the sweep or a job of its own. It is
 the sweep: it already runs every 5 minutes, holds a lock so only one runs at a time, has the
@@ -20,6 +20,7 @@ from argus.bank.notices import Notifier
 from argus.datev.gateway import DatevGateway
 from argus.payments.notices import NoticePass, send_stop_notices
 from argus.payments.run import BuiltRun, build_due_run
+from argus.payments.summary import SummaryPass, send_summaries
 from argus.payments.transfers import TransferPass, prepare_transfers
 
 log = logging.getLogger("argus.payments.daily")
@@ -39,6 +40,7 @@ class Payments:
 class PaymentPass:
     built: BuiltRun | None = None
     transfers: TransferPass = field(default_factory=TransferPass)
+    summaries: SummaryPass = field(default_factory=SummaryPass)
     notices: NoticePass = field(default_factory=NoticePass)
     failed: int = 0
 
@@ -58,6 +60,13 @@ def run_payments(engine: Engine, payments: Payments, today: date | None = None) 
         except Exception:
             log.exception("Payment transfers could not be prepared, the next sweep tries again")
             result.failed += 1
+    # The summary to Benjamin, once the transfers exist (#49). Before anything goes to Wise.
+    try:
+        result.summaries = send_summaries(engine, payments.notifier, today)
+        result.failed += result.summaries.failed
+    except Exception:
+        log.exception("Payment run summaries could not be sent, the next sweep tries again")
+        result.failed += 1
     try:
         result.notices = send_stop_notices(engine, payments.notifier)
         result.failed += result.notices.failed

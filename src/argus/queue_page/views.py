@@ -63,6 +63,9 @@ REASON_TEXT: dict[ExceptionReason, str] = {
     ExceptionReason.TAX_KEY_UNCONFIRMED: "Nobody confirmed that this invoice has no tax key",
     ExceptionReason.WISE_RATE_MISSING: "ARGUS could not read the Wise rate for this invoice",
     ExceptionReason.VENDOR_IBAN_MISSING: "DATEV gave no IBAN to pay this invoice to",
+    ExceptionReason.PAYMENT_SUMMARY_NOT_SENT: (
+        "The payment run summary did not reach Benjamin on its hand over day"
+    ),
 }
 
 
