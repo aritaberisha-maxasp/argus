@@ -59,6 +59,7 @@ LABELS: dict[str, str] = {
     "duplicate_of": "Duplicate of case",
     "currency": "Currency",
     "first_approval_on": "First approval on",  # missing Wise rate (#211)
+    "approved_on": "Approved on",  # missing Wise rate for booking (#44)
     "run_id": "Payment run",  # payment run summary and hand over (#49, #50)
     "summary": "Summary",
     "period": "Statement month",

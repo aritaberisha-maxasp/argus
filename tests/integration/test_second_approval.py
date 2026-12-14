@@ -43,10 +43,11 @@ from argus.cases.store import (
     move_case,
     unit_of_work,
 )
-from argus.intake.approvals import Approvals, request_approvals, stored_requests, wise_time
+from argus.intake.approvals import Approvals, request_approvals, stored_requests
 from argus.intake.graph import GraphCall, GraphClient
 from argus.invoices_page.resolve import resolve_from_page
 from argus.invoices_page.trail import case_trail
+from argus.wise.rates import wise_time
 from standins.entra.app import FakeEntra
 from standins.graph.app import MAILBOX, create_app
 from tests.unit.intake.graph_helpers import BASE_URL, TOKEN, StaticTokens, standin_transport

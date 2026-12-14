@@ -70,8 +70,8 @@ moves and sends nothing: it reads the mode at the start and again before each em
 import logging
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from datetime import datetime
+from decimal import Decimal
 from typing import Any, Protocol
 
 import httpx
@@ -81,6 +81,11 @@ from argus.cases.model import Actor, CaseKind, CaseStatus, ExceptionReason, Outc
 from argus.cases.store import get_case, move_case, open_exception, resolve_exception, unit_of_work
 from argus.intake.graph import ApprovalMail, GraphApiError, GraphCallRefused, NudgeMail
 from argus.intake.mode import is_live
+from argus.wise.rates import (
+    RateSource,
+    rate_from,
+    wise_time,
+)
 from argus.working_days import BERLIN, add_working_days, berlin_date
 
 log = logging.getLogger("argus.intake.approvals")
@@ -102,13 +107,6 @@ class NudgeMailbox(Protocol):
     :class:`argus.intake.graph.GraphClient`, built with a ``nudge_lookup`` too."""
 
     def send_approval_nudge(self, mail: NudgeMail) -> None: ...
-
-
-class RateSource(Protocol):
-    """The one Wise call the pass needs (#39): the rate from one currency to another at a time.
-    :class:`argus.wise.client.WiseClient` is the real one."""
-
-    def get_rate(self, source: str, target: str, at: str | None = None) -> Mapping[str, Any]: ...
 
 
 @dataclass(frozen=True)
@@ -399,42 +397,11 @@ _NO_AMOUNT = """
 """
 
 
-class RateUnreadable(ValueError):
-    """Wise answered, but not with a rate above 0 and its time."""
-
-
-# How far the time of a Wise rate may lie from the first approval: Wise answers with the rate
-# of the minute (at most the hour) at or before the time asked, and clocks differ a little. The
-# database holds the same window (migration 0023).
-RATE_BEFORE = timedelta(hours=1)
-RATE_AFTER = timedelta(minutes=5)
-
-
-def wise_time(moment: datetime) -> str:
-    """A time as Wise's rate examples write it: UTC, to the second, no offset."""
-    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S")
-
-
 def _rate_of(
     answer: Mapping[str, Any], currency: str, decided_at: datetime
 ) -> tuple[Decimal, datetime]:
-    """The rate and its time from a Wise answer, or RateUnreadable. Only a rate from the
-    currency to EUR, from the time of the first approval, counts (code review of PR 210)."""
-    try:
-        rate = Decimal(str(answer["rate"]))
-        at = datetime.fromisoformat(str(answer["time"]).strip())
-        pair = (str(answer["source"]).upper(), str(answer["target"]).upper())
-    except (KeyError, TypeError, ValueError, InvalidOperation):
-        raise RateUnreadable("Wise gave no rate, time and currencies") from None
-    if at.tzinfo is None:
-        at = at.replace(tzinfo=UTC)  # Wise writes UTC
-    if not rate.is_finite() or rate <= 0:
-        raise RateUnreadable("Wise gave no rate above 0")
-    if pair != (currency, "EUR"):
-        raise RateUnreadable("Wise gave a rate for other currencies")
-    if not decided_at - RATE_BEFORE <= at <= decided_at + RATE_AFTER:
-        raise RateUnreadable("Wise gave a rate from another time than the first approval")
-    return rate, at
+    """The rate and its time from a Wise answer, from the time of the first approval."""
+    return rate_from(answer, currency, decided_at)
 
 
 def rate_missing_from(decided_at: datetime) -> datetime:

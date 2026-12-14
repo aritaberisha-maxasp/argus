@@ -518,7 +518,10 @@ def sweep(
                 result.failed += result.approvals.failed
             if sorting is not None and sorting.vendors is not None:
                 # After the approvals, so the payment run below already finds what was booked.
-                result.bookings = book_approved(engine, sorting.vendors)
+                # The Wise rate for a case in another currency than EUR (#44) comes from the
+                # same read only Wise client as the approval check (#39).
+                rates = sorting.approvals.rates if sorting.approvals is not None else None
+                result.bookings = book_approved(engine, sorting.vendors, rates=rates)
                 result.failed += result.bookings.failed
         elif sorting is not None:
             seen = observe_person(engine, graph, sorting.person_folders, in_inbox)
