@@ -10,7 +10,8 @@ The requirements live in [docs/requirements/requirements.md](docs/requirements/r
 
 ## Who is who
 
-- **Arita** is the product owner on the human side and the only person who merges. Arita relays business questions to Max ASP. Never contact Max ASP staff directly.
+- **Arita** is the product owner on the human side. Arita answers business questions, relays them to Max ASP and schedules demos. Never contact Max ASP staff directly.
+- **The merge thread** (a thread the coordinator starts) merges PRs that passed the merge gate in [docs/process/workflow.md](docs/process/workflow.md#merging). Arita decided this on 14 Dec 2026. Before that, Arita merged every PR.
 - **The coordinator** (the project's main Claude session) acts as Scrum Master: it routes work, starts threads and posts the daily digest.
 - **Agents** work in their own project threads, one role per thread. Role cards are in [docs/team/roles/](docs/team/roles/).
 
@@ -21,12 +22,13 @@ See [docs/process/workflow.md](docs/process/workflow.md) for the full flow, boar
 1. Every piece of work starts as a GitHub issue that meets the [Definition of Ready](docs/process/definition-of-ready.md).
 2. One issue, one branch, one PR. Open the PR early as a normal PR, not a draft (our GitHub access cannot take a PR out of draft), and link the issue with `Closes #<n>`.
 3. Drive the PR until CI is green, review comments are handled and QA has posted test evidence.
-4. Then add the label `ready-for-arita` and move the issue to that column. Arita reviews and merges.
+4. Then add the label `ready-for-arita` and move the issue to that column. The merge thread merges it once the merge gate holds, and keeps [docs/runbooks/needs-arita.md](docs/runbooks/needs-arita.md) current so Arita always sees what needs her.
 5. A PR is done only when it meets the [Definition of Done](docs/process/definition-of-done.md).
 
 ## Rules nobody breaks
 
-- **Never merge a PR, never enable auto merge, never push to `main`.** Arita merges everything.
+- **Only the merge thread merges, and only a PR that passes the merge gate.** Never merge your own PR, never enable auto merge, never push to `main`. Never merge a PR that has an open `needs-arita` question or a "Before you merge" step that only Arita can do.
+- **Keep Arita in the loop.** Everything that needs Arita goes in [docs/runbooks/needs-arita.md](docs/runbooks/needs-arita.md): open questions, steps before or after a merge, secrets, access, branches to delete and demo prep.
 - **Never skip, disable or weaken a test** to get CI green.
 - **No real secrets anywhere** in the repo, issues, PRs, memory or logs. Use placeholders and environment variables. Real credentials for Microsoft 365, DATEV and Wise are handled by Arita.
 - **No real customer, vendor or personal data in the repo.** Test fixtures are synthetic.

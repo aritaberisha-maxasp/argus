@@ -40,7 +40,10 @@ What each exception can end as here:
 - **IBAN mismatch**: reject the invoice. "Fixed in DATEV" is never offered here: ARGUS checks
   the IBAN against DATEV again on every sweep and ends the block by itself once DATEV holds the
   invoice's IBAN (#36, PR-05, VM-04). A click cannot stand in for that check.
-- **Payment failed**: nothing yet. Where the case goes depends on the payment run (#40 onwards).
+- **Payment failed**: Wise cancelled, refunded or bounced the transfer (#51). Back to the pool,
+  and the next run pays it. Rejecting is not offered: the case was in a payment run, so the
+  database does not let it close. To keep it from being paid, hold it once it is back in the
+  pool.
 - **Customer question**: answered, the case carries on.
 - **Booking error**: fixed in DATEV, the case carries on.
 - **Blank tax key to confirm**: no tax key is right, the case carries on and is booked without
@@ -132,6 +135,13 @@ REMOVED_IN_WISE = Choice(
     " goes back to the payment pool, still held back if it was held.",
     case_to=CaseStatus.BOOKED,
 )
+BACK_TO_POOL_AFTER_FAILED = Choice(
+    Outcome.PUT_BACK_IN_POOL,
+    "Back to the pool",
+    "The vendor was not paid. The invoice goes back to the payment pool, and the next payment"
+    " run pays it, unless you hold it.",
+    case_to=CaseStatus.BOOKED,
+)
 
 NO_TAX_KEY_IS_RIGHT = Choice(
     Outcome.ACCEPTED_WITH_COMMENT,
@@ -162,7 +172,8 @@ _CARRY_ON: dict[ExceptionReason, tuple[Choice, ...]] = {
     ExceptionReason.SECOND_APPROVER_SAME_PERSON: (SAME_PERSON_CARRY_ON,),
     # Answered on the queue page, which sends the invoice back to the approver (#192).
     ExceptionReason.APPROVER_QUERY: (),
-    ExceptionReason.PAYMENT_FAILED: (),  # depends on the payment run
+    # Wise cancelled, refunded or bounced the transfer (#51).
+    ExceptionReason.PAYMENT_FAILED: (BACK_TO_POOL_AFTER_FAILED,),
     # Only once Benjamin removed the transfer in Wise (#47; Arita, 28 Oct).
     ExceptionReason.TRANSFER_TO_REMOVE: (REMOVED_IN_WISE,),
     ExceptionReason.CUSTOMER_QUERY: (ANSWERED,),
@@ -171,9 +182,17 @@ _CARRY_ON: dict[ExceptionReason, tuple[Choice, ...]] = {
     ExceptionReason.TAX_KEY_UNCONFIRMED: (NO_TAX_KEY_IS_RIGHT,),
     # ARGUS ends it itself once it reads the Wise rate; carrying on would not bring it (#211).
     ExceptionReason.WISE_RATE_MISSING: (),
+    # Once the bank details are fixed in DATEV, the invoice goes back to the pool (#48).
+    ExceptionReason.VENDOR_IBAN_MISSING: (FIXED_IN_DATEV, CARRY_ON),
 }
 # Reasons that never close the case from here.
-_NEVER_CLOSE = frozenset({ExceptionReason.PAYMENT_FAILED, ExceptionReason.TRANSFER_TO_REMOVE})
+_NEVER_CLOSE = frozenset(
+    {
+        ExceptionReason.PAYMENT_FAILED,
+        ExceptionReason.TRANSFER_TO_REMOVE,
+        ExceptionReason.VENDOR_IBAN_MISSING,  # booked, so it is never closed from here
+    }
+)
 
 # A sentence for the page when the exception cannot end here, or only partly.
 NOTES: dict[ExceptionReason, str] = {
@@ -217,7 +236,9 @@ NOTES: dict[ExceptionReason, str] = {
         " reject the invoice. If this stays, ask the admin to check the Wise connection."
     ),
     ExceptionReason.PAYMENT_FAILED: (
-        "A failed payment cannot be resolved from this page yet. It depends on the payment run."
+        "Wise did not pay this invoice. Check why in Wise, then put it back in the pool. It"
+        " cannot be rejected here, because it was already in a payment run. To keep it from"
+        " being paid, hold it once it is back in the pool."
     ),
 }
 

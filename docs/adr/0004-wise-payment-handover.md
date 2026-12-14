@@ -20,7 +20,7 @@ Arita agreed on 16 Oct 2026 to go ahead with the working assumptions from the sp
 Option 1.
 
 - Benjamin creates a Wise team member "ARGUS" that may set up payments, with approval required for all its payments. That user creates a full access personal token, which Arita stores as a secret.
-- Per run and source currency ARGUS creates one batch group, adds one transfer per vendor payment (with a new ID for each hand over attempt as `customerTransactionId`) and marks the group `COMPLETED`. Then it stops. Benjamin funds the batch in the Wise web app.
+- Per run and source currency ARGUS creates one batch group, adds one transfer per vendor payment (with one `customerTransactionId` per payment, stored before the first call and sent again on every retry, so Wise never creates it twice; #50) and marks the group `COMPLETED`. Then it stops. Benjamin funds the batch in the Wise web app.
 - The ARGUS Wise client only knows an allowlist of method and path pairs and refuses everything else. Tests prove it refuses the funding calls, and a CI check fails if a funding path appears in the code.
 - On every run ARGUS reads each Wise recipient again and compares it with DATEV, and after completing a batch group it reads the group back and compares it with the run summary. Any difference blocks the payment or alerts Benjamin before funding.
 - Any failed step puts the payment, or the whole run, in the exception queue. A `cancelled` transfer also goes there, so Benjamin decides whether it is paid later.
