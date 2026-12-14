@@ -10,15 +10,9 @@ Last updated: 14 Dec 2026.
 
 ## 1. Questions that hold a PR
 
-These PRs passed every check but are not merged, because a question is open. Answer in the project or on the issue. "Default is fine" is a valid answer.
+None right now. When a PR passed every check but waits for an answer from Arita, it is listed here with the question and the default.
 
-| PR | Question | Default if you agree |
-|---|---|---|
-| [PR 237](https://github.com/aritaberisha-maxasp/argus/pull/237) (#50) | [Should ARGUS wait between the summary email and the hand over to Wise](https://github.com/aritaberisha-maxasp/argus/issues/50), so Benjamin has time to hold an invoice in ARGUS? | No wait. The hand over follows the summary in the same sweep. A hold after that still works by removing the transfer in Wise before funding. |
-| [PR 238](https://github.com/aritaberisha-maxasp/argus/pull/238) (#51) | A payment that bounces back after Wise said "sent" stays Paid in ARGUS. Build the bounce check in this PR, or in a follow up story together with the 5 working day reminder, unknown status in the digest and rejecting a failed invoice? | Follow up story. PR 238 merges as it is. |
-| [PR 234](https://github.com/aritaberisha-maxasp/argus/pull/234) (#44) | For an invoice in another currency, ARGUS books net, VAT and gross in EUR at the Wise rate. German VAT law (§16(6) UStG) names the monthly rate the Finance Ministry publishes, and allows a daily rate only with the tax office's consent. Is the Wise rate fine for the VAT amount? Please check with whoever files Max ASP's VAT return. | Wise rate for everything, as built. |
-
-PR 235 (#42) is built on PR 234, so it waits with it.
+Answered on 14 Dec 2026, defaults kept: no wait before the Wise hand over (PR 237, #50); bounce after sent goes to a follow up story (PR 238, #51); VAT on invoices in another currency is booked at the Wise rate (PR 234, #44).
 
 ## 2. Other open questions
 
