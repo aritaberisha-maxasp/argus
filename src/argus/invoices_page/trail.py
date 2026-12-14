@@ -91,6 +91,10 @@ EVENT_TEXT: dict[str, str] = {
     "payment_stop_notice_sent": "ARGUS emailed Benjamin to remove the transfer in Wise",
     "payment_transfer_prepared": "ARGUS prepared the transfer for the invoice",
     "payment_transfer_withdrawn": "ARGUS withdrew the prepared transfer for the invoice",
+    # The hand over to Wise (#50): the transfer is in a batch in Wise, unfunded.
+    "wise_transfer_added": "ARGUS added the transfer for the invoice to a batch in Wise, unfunded",
+    # What Wise did with the transfer after Benjamin funded it (#51).
+    "wise_transfer_status_changed": "Wise reported a new status for the transfer of the invoice",
     "payment_stop_notice_not_sent": (
         "ARGUS did not email Benjamin to remove the transfer in Wise (shadow mode)"
     ),
@@ -263,10 +267,30 @@ def _payment_text(event_type: str, details: dict[str, Any], what: str) -> str | 
             f" {details.get('currency')} to vendor account {details.get('vendor_account')}"
             f" (IBAN ending {details.get('iban_last4')}) for {what} in {run}"
         )
+    if event_type == "wise_transfer_status_changed":
+        status = str(details.get("new_status"))
+        return (
+            f"Wise reported transfer {details.get('wise_transfer_id')} in {run} as"
+            f" {WISE_STATUS_TEXT.get(status, f'{_words(status)} (a status ARGUS does not know)')}"
+        )
     if event_type == "payment_transfer_withdrawn":
         why = WITHDRAWN_TEXT.get(str(details.get("why")))
         return f"ARGUS withdrew the prepared transfer in {run}" + (f": {why}" if why else "")
     return None
+
+
+# Wise's transfer statuses in plain words (#51).
+WISE_STATUS_TEXT = {
+    "outgoing_payment_sent": "sent to the vendor",
+    "cancelled": "cancelled",
+    "funds_refunded": "cancelled, money refunded",
+    "bounced_back": "bounced back from the vendor's bank",
+    "incoming_payment_waiting": "waiting for funding",
+    "incoming_payment_initiated": "funding started",
+    "processing": "processing",
+    "funds_converted": "money converted",
+    "waiting_recipient_input_to_proceed": "waiting for the vendor's details",
+}
 
 
 WITHDRAWN_TEXT = {
@@ -279,6 +303,7 @@ REMOVED_TEXT = {
     "payment_hold": "held back, back in the pool",
     "direct_debit": "paid by direct debit, back in the pool",
     "back_to_pool": "back in the pool",
+    "run_released": "the run was not handed over on its day, back in the pool",
     "no_iban": "DATEV gave no IBAN for the vendor, see the exception",
     "credit_exceeds_invoices": (
         "the vendor's credit notes are not smaller than its invoices, so nothing was paid;"
@@ -325,7 +350,9 @@ def describe(
     """One plain sentence for an event of the trail. For a credit note the booking and payment
     run sentences say "credit note", not "invoice" (#45)."""
     what = "credit note" if credit_note else "invoice"
-    if event_type.startswith("payment_") and (said := _payment_text(event_type, details, what)):
+    if event_type.startswith(("payment_", "wise_transfer_status")) and (
+        said := _payment_text(event_type, details, what)
+    ):
         return said
     if event_type.startswith(("datev_booking_", "booked_in_datev")) and (
         said := _booking_text(event_type, details, what)

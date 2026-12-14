@@ -10,6 +10,7 @@ All data is synthetic and kept in memory. ``GET /_standin/records`` shows it and
 """
 
 import os
+import secrets
 import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -34,7 +35,9 @@ class Records:
         self.quotes: dict[str, JsonObject] = {}
         self.batch_groups: dict[str, JsonObject] = {}
         self.transfers: dict[int, JsonObject] = {}
-        self._ids = count(70_000_001)
+        # Like Wise, IDs never repeat, also across stand ins started by the same tests, which
+        # share one database where a Wise ID is unique (#50).
+        self._ids = count(70_000_001 + secrets.randbelow(10**9) * 1000)
 
     def next_id(self) -> int:
         return next(self._ids)

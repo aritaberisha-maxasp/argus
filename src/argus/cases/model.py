@@ -91,6 +91,12 @@ class ExceptionReason(StrEnum):
     # DATEV holds no IBAN for the vendor of an invoice in a payment run, or could not say right
     # now. The invoice left the run; once a person ends this, it is back in the pool (#48).
     VENDOR_IBAN_MISSING = "vendor_iban_missing"
+    # The summary of a payment run did not reach Benjamin by the end of its hand over day, so
+    # nothing of the run goes to Wise. It belongs to the run, not to a case (#49).
+    PAYMENT_SUMMARY_NOT_SENT = "payment_summary_not_sent"
+    # A payment run was not handed over to Wise on its hand over day and went back to the pool,
+    # or Wise did not take it the way ARGUS handed it over. It belongs to the run (#50).
+    PAYMENT_HANDOVER_FAILED = "payment_handover_failed"
 
 
 class Outcome(StrEnum):

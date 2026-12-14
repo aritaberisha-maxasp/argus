@@ -24,18 +24,24 @@ from argus.auth import Role
 from argus.cases.model import Actor, CaseKind, ExceptionReason, Outcome
 from argus.cases.model import CaseStatus as S
 from argus.cases.store import CaseRuleBroken, unit_of_work
+from argus.datev.models import Account, BankAccount
 from argus.documents.store import MemoryDocumentStore
 from argus.invoices_page.resolve import open_case_exception, resolve_from_page
 from argus.invoices_page.trail import case_trail
 from argus.payments.choices import PaymentChoice, make_choice
 from argus.payments.daily import Payments, run_payments
+from argus.payments.handover import hand_over_runs
 from argus.payments.notices import send_stop_notices
 from argus.payments.pool import DIRECT_DEBIT_SQL
 from argus.payments.run import RUN_ACTOR, BuiltRun, build_due_run, run_after
 from argus.payments.run_calendar import PaymentRunDate, runs_in_month
+from argus.payments.summary import send_summaries
+from argus.payments.transfers import prepare_transfers
 from standins.entra.app import FakeEntra
+from standins.wise.app import create_app as create_wise_standin
 from tests.integration.approval_helpers import HELPER_APPROVER
 from tests.integration.test_case_store import new_case, status_of, walk
+from tests.unit.wise_helpers import client_for, standin_transport
 
 pytestmark = [
     pytest.mark.req("PY-04", "PY-05", "PY-06", "PY-10", "PY-13", "NF-04"),
@@ -124,23 +130,85 @@ def choose(app: Engine, case_id: int, choice: PaymentChoice, reason: str = "Test
         return make_choice(db, case_id, choice, reason)
 
 
-def hand_over(app: Engine, run_id: int) -> None:
-    """What #50 will do once the run is with Wise."""
-    with unit_of_work(app, Actor.system("wise-handover")) as db:
-        db.execute(
-            text("update payment_run set handed_over_at = clock_timestamp() where id = :id"),
-            {"id": run_id},
+class _AnyVendor:
+    """DATEV for the hand over helpers: every vendor holds the well known test IBAN."""
+
+    def get_vendor(self, number: int) -> Account:
+        return Account(
+            number=number,
+            name="Test Vendor GmbH",
+            bank_accounts=(BankAccount(iban="DE89370400440532013000", currency="EUR"),),
         )
 
 
-def hand_over_all(app: Engine) -> None:
-    with unit_of_work(app, Actor.system("wise-handover")) as db:
+class _Inbox:
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, str]] = []
+
+    def send_notice(self, subject: str, text: str) -> None:
+        self.sent.append((subject, text))
+
+
+def summary_sent(app: Engine, run_ids: list[int]) -> None:
+    """What the sweep does before a hand over: the transfers (#48), then the summary to Benjamin
+    (#49). Since 0033 the database hands a run to Wise only once its summary is sent."""
+    with app.connect() as db:
+        rows = db.execute(
+            text("select id, handover_on from payment_run where id = any(:ids)"),
+            {"ids": run_ids},
+        )
+        days = {r.id: r.handover_on for r in rows}
+    for run_id in run_ids:
+        prepare_transfers(app, _AnyVendor(), runs=[run_id])  # type: ignore[arg-type]
+        sent = send_summaries(app, _Inbox(), days[run_id], runs=[run_id])
+        assert sent.failed == 0
+
+
+def hand_over(app: Engine, run_id: int) -> None:
+    """What the sweep does on the hand over day: transfers, summary, then the hand over to the
+    Wise stand in (#50). Since 0034 only that sets ``handed_over_at``."""
+    hand_over_all(app, [run_id])
+
+
+def settle_wise_transfers(owner: Engine) -> None:
+    """Mark every transfer that other tests handed over as sent, so a sweep that reads Wise
+    transfer statuses (#51) does not ask its own stand in for transfers it never saw. The
+    owner writes the rows with the triggers off for this one statement: clean up only (the same
+    as the run clean up in tests/integration/test_wise_handover.py)."""
+    with owner.begin() as db:
+        db.execute(text("set local session_replication_role = replica"))
         db.execute(
             text(
-                "update payment_run set handed_over_at = clock_timestamp()"
-                " where handed_over_at is null"
+                "insert into wise_transfer_status (wise_payment_id, status, seen_at, seen_by)"
+                " select w.id, 'outgoing_payment_sent', clock_timestamp(), 'system:test-clean-up'"
+                " from wise_payment w where w.wise_transfer_id is not null"
+                "   and not wise_transfer_final(w.id)"
             )
         )
+
+
+def hand_over_all(app: Engine, run_ids: list[int] | None = None) -> None:
+    if run_ids is None:
+        with app.connect() as db:
+            run_ids = list(
+                db.execute(
+                    text(
+                        "select id from payment_run"
+                        " where handed_over_at is null and released_at is null"
+                    )
+                ).scalars()
+            )
+    summary_sent(app, run_ids)
+    with app.connect() as db:
+        rows = db.execute(
+            text("select id, handover_on from payment_run where id = any(:ids)"),
+            {"ids": run_ids},
+        )
+        days = {r.id: r.handover_on for r in rows}
+    with client_for(standin_transport(create_wise_standin())) as wise:
+        for run_id in run_ids:
+            done = hand_over_runs(app, wise, days[run_id], runs=[run_id])
+            assert done.run_ids == [run_id], f"payment run {run_id} was not handed over"
 
 
 def events(app: Engine, case_id: int, *types: str) -> list[dict[str, Any]]:
@@ -597,6 +665,7 @@ def test_building_a_run_calls_nothing_outside(
     def refuse(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError("the payment run must not call out")
 
+    hand_over_all(app)  # no run of another test stays open for this sweep to release (#50)
     monkeypatch.setattr(httpx.Client, "send", refuse)
     monkeypatch.setattr(httpx.AsyncClient, "send", refuse)
     case_id = booked(app, vendor, due=date(2030, 1, 1))
