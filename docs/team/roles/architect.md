@@ -16,4 +16,4 @@
 **You never**
 - Pick an interface that the vendor does not support (NF-06).
 - Choose hosting or storage outside the EU (NF-03).
-- Merge, or approve your own design without an ADR when the choice matters later.
+- Merge (only the merge thread merges), or approve your own design without an ADR when the choice matters later.
