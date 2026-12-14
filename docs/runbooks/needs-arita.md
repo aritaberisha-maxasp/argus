@@ -6,7 +6,7 @@ Everything the team cannot do without Arita, in one place. Agents merge PRs that
 
 A runbook update only changes facts on this page, not rules. So the merge thread may merge its own update to this page once CI is green, without a review thread. Any change to a rule still goes through review.
 
-Last updated: 14 Dec 2026.
+Last updated: 14 Dec 2026, after merging PRs 232 and 234 to 238 (all six that were waiting).
 
 ## 1. Questions that hold a PR
 
@@ -20,7 +20,9 @@ Answered on 14 Dec 2026, defaults kept: no wait before the Wise hand over (PR 23
 
 ## 3. Steps after a merge
 
-None open right now. When a merged PR names a step for you under "After you merge", it is listed here with the PR.
+- **Demo mailbox is empty again.** Each merge on 14 Dec deployed, and every deploy empties it. Before the next demo, reset and seed it as in section 6.
+- **Wise sandbox run (PR 237, PR 238).** Once `WISE_SANDBOX_TOKEN` and `WISE_SANDBOX_PROFILE_ID` are set (section 4), ask the coordinator for a thread to run `pytest tests/integration/test_wise_paid.py -k sandbox` and the AC-4 sandbox test, and post the results on PRs 237 and 238.
+- **Payment run summary (PR 236).** Confirm `ARGUS_REMINDER_FORWARD_TO` is set in Azure (section 4).
 
 ## 4. Secrets, settings and access
 
@@ -36,7 +38,7 @@ None open right now. When a merged PR names a step for you under "After you merg
 
 Our GitHub access cannot delete branches. These hold no open PR:
 
-- `feat/42-voucher-link`: a copy of PR 235. Delete after PR 235 merges.
+- `feat/42-voucher-link`: a copy of PR 235, which is merged. Safe to delete.
 - `test/230-ac3-eur-5000-boundary`, `docs/187-189-iban-notes`, `feat/180-exception-endings`, `sprint-0/team-foundations`: nothing that is not on main.
 - `fix/90-mailbox-go-live-checks`: its PR 119 merged on 11 Nov.
 - `feat/133-entra-settings-azure` and `fix/106-own-vat-id-issuer`: one commit each that never had a PR. Have a look before deleting.
