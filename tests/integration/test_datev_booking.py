@@ -57,6 +57,9 @@ from argus.documents.store import MemoryDocumentStore
 from argus.intake.accounts import Chart, EnteredAccount, EnteredBy, store_entered
 from argus.intake.mode import IntakeMode
 from argus.invoices_page.resolve import NO_TAX_KEY_IS_RIGHT, choices_for
+from argus.invoices_page.trail import case_trail
+from argus.payments.run import BuiltRun, build_due_run
+from argus.payments.run_calendar import PaymentRunDate, runs_in_month
 from tests.integration.approval_helpers import decide, send_for_approval
 from tests.integration.conftest import set_mode
 from tests.integration.test_queue_page import received_email
@@ -374,7 +377,8 @@ def test_two_workers_cannot_both_send_one_case(
 
 
 def _open_attempt(db: Connection, case_id: int, *, found_before_sending: bool = False) -> None:
-    """Start an attempt the way the job does, as if it stopped right after."""
+    """Start an attempt the way the job does, as if it stopped right after. A credit note's
+    amounts are below zero, like the case's (#45)."""
     db.execute(
         text(
             """
@@ -383,7 +387,9 @@ def _open_attempt(db: Connection, case_id: int, *, found_before_sending: bool = 
                                        net_minor, vat_minor, gross_minor, due_date, voucher_link,
                                        found_before_sending)
             select c.id, p.id, d.id, c.partner_account, p.gl_account, p.tax_key,
-                   c.document_number, date '2026-11-02', 10000, 1900, c.gross_minor,
+                   c.document_number, date '2026-11-02',
+                   (10000 * sign(c.gross_minor))::bigint, (1900 * sign(c.gross_minor))::bigint,
+                   c.gross_minor,
                    date '2026-12-02', 'argus-document:sha256:test', :found
             from invoice_case c
             join lateral (select * from account_proposal where case_id = c.id
@@ -549,17 +555,28 @@ def test_the_account_cannot_change_after_approval(app: Engine, vendor: str, stor
 
 
 @pytest.mark.req("BK-04", "BK-05")
-def test_other_currencies_and_credit_notes_wait_until_their_stories(
+def test_invoices_and_credit_notes_in_other_currencies_wait_until_44(
     app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
 ) -> None:
     usd = approved_case(app, vendor, store, currency="USD")
-    credit = approved_case(app, vendor, store, kind=CaseKind.INCOMING_CREDIT_NOTE)
+    gbp_credit = approved_case(
+        app,
+        vendor,
+        store,
+        kind=CaseKind.INCOMING_CREDIT_NOTE,
+        currency="GBP",
+        gross=-11900,
+        net="-100.00",
+        vat="-19.00",
+    )
 
-    done = book_approved(app, datev, cases=[usd, credit], live=always_live)
+    done = book_approved(app, datev, cases=[usd, gbp_credit], live=always_live)
 
-    assert (done.waiting, done.booked, done.stopped) == (2, 0, 0)
+    assert (done.waiting, done.booked, done.stopped, done.failed) == (2, 0, 0, 0)
     assert bookings(fake) == []
     assert case_of(app, usd).status is CaseStatus.APPROVED
+    assert case_of(app, gbp_credit).status is CaseStatus.APPROVED
+    assert attempts(app, gbp_credit) == []
 
 
 def test_nothing_is_sent_in_shadow_mode(
@@ -1235,3 +1252,309 @@ def test_amounts_that_do_not_add_up_are_not_booked(
     assert bookings(fake) == []
     found = open_exception_of(app, case_id)
     assert "is not the gross amount" in found.detail
+
+
+# ------------------------------------------------------------------- credit notes (#45)
+
+
+def credit_note(
+    app: Engine, vendor: str, store: MemoryDocumentStore | None, *, sign: int = -1, **kw: Any
+) -> int:
+    """An approved EUR credit note of the vendor over EUR 119.00, its amounts below zero as the
+    case carries them (or above zero, as some documents show them)."""
+    return approved_case(
+        app,
+        vendor,
+        store,
+        kind=CaseKind.INCOMING_CREDIT_NOTE,
+        gross=sign * 11900,
+        net="-100.00" if sign < 0 else "100.00",
+        vat="-19.00" if sign < 0 else "19.00",
+        **kw,
+    )
+
+
+@pytest.mark.req("BK-05", "BK-03")
+def test_an_approved_credit_note_is_booked_as_a_credit_note_on_its_vendor_account(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    case_id = credit_note(app, vendor, store)
+
+    done = book_approved(app, datev, cases=[case_id], live=always_live)
+
+    assert (done.booked, done.waiting, done.failed) == (1, 0, 0)
+    [record] = bookings(fake)
+    assert record["account_number"] == int(vendor)
+    assert (record["contra_account_number"], record["tax_key"]) == (4930, "9")
+    assert record["document_field1"] == number_of(app, case_id)
+    assert record["date"] == "2026-11-02"
+    # DATEV takes the amounts above zero; the debit side of the vendor account marks the
+    # credit note, the way an invoice is marked by the credit side ("H").
+    assert record["debit_credit_identifier"] == "S"
+    assert (record["net_amount"], record["tax_amount"], record["amount"]) == (
+        "100.00",
+        "19.00",
+        "119.00",
+    )
+    assert record["document_link"].startswith(VOUCHER_PREFIX)
+    # DATEV lists it below zero on the vendor account.
+    [posting] = [
+        p
+        for p in datev.list_postings(int(vendor), date(2026, 11, 2), date(2026, 11, 2))
+        if p.document_number == record["document_field1"]
+    ]
+    assert posting.gross == Decimal("-119.00")
+    # BK-07: the reference is on the case, which now waits in the payment pool.
+    case = case_of(app, case_id)
+    assert case.status is CaseStatus.BOOKED
+    [attempt] = attempts(app, case_id)
+    assert (attempt.outcome, attempt.reference) == ("booked", case.datev_booking_ref)
+    # The attempt keeps the case's own sign.
+    assert (attempt.net_minor, attempt.vat_minor, attempt.gross_minor) == (-10000, -1900, -11900)
+    assert [kind for kind, _ in events(app, case_id)] == ["datev_booking_sent", "booked_in_datev"]
+
+
+@pytest.mark.req("BK-05")
+def test_a_credit_note_shown_above_zero_is_still_booked_as_a_credit_note(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    case_id = credit_note(app, vendor, store, sign=1)
+
+    done = book_approved(app, datev, cases=[case_id], live=always_live)
+
+    assert done.booked == 1
+    [record] = bookings(fake)
+    assert (record["debit_credit_identifier"], record["amount"]) == ("S", "119.00")
+    [attempt] = attempts(app, case_id)
+    assert attempt.gross_minor == 11900  # as the case carries it
+    assert case_of(app, case_id).status is CaseStatus.BOOKED
+
+
+@pytest.mark.req("BK-05")
+def test_a_credit_note_whose_net_and_vat_disagree_in_sign_is_not_booked(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    case_id = approved_case(
+        app,
+        vendor,
+        store,
+        kind=CaseKind.INCOMING_CREDIT_NOTE,
+        gross=-8100,
+        net="-100.00",
+        vat="19.00",
+    )
+
+    done = book_approved(app, datev, cases=[case_id], live=always_live)
+
+    assert (done.stopped, done.booked) == (1, 0)
+    assert bookings(fake) == []
+    found = open_exception_of(app, case_id)
+    assert found.detail.startswith("ARGUS cannot book this credit note:")
+    assert "is not the gross amount" in found.detail
+
+
+@pytest.mark.req("BK-05", "IN-10")
+def test_a_credit_note_already_in_datev_is_recorded_as_found_and_not_sent(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    case_id = credit_note(app, vendor, store)
+    gateway = BookedByHand(datev)
+    gateway.book_by_hand(vendor, number_of(app, case_id), "-119.00", date(2026, 11, 2))
+
+    done = book_approved(app, gateway, cases=[case_id], live=always_live, today=december)
+
+    assert (done.booked, done.found_before_sending, gateway.sent) == (1, 1, 0)
+    assert bookings(fake) == []
+    case = case_of(app, case_id)
+    assert case.status is CaseStatus.BOOKED
+    assert case.datev_booking_ref == f"found:20260101:{vendor}:{case.document_number}"
+    [held] = attempts(app, case_id)
+    assert (held.outcome, held.found_before_sending, held.gross_minor) == ("booked", True, -11900)
+    assert [k for k, _ in events(app, case_id)] == ["booked_in_datev"]
+
+
+@pytest.mark.req("BK-05", "IN-10", "EX-01")
+@pytest.mark.parametrize("held", ["-11.90", "119.00"])
+def test_a_credit_note_number_in_datev_with_another_amount_goes_to_a_person(
+    app: Engine,
+    fake: TestClient,
+    datev: DatevConnectGateway,
+    vendor: str,
+    store: Any,
+    held: str,
+) -> None:
+    """Another amount, or the same amount above zero (an invoice, not a credit note): nothing
+    is sent, a person checks in DATEV."""
+    case_id = credit_note(app, vendor, store)
+    gateway = BookedByHand(datev)
+    gateway.book_by_hand(vendor, number_of(app, case_id), held, date(2026, 11, 2))
+
+    done = book_approved(app, gateway, cases=[case_id], live=always_live, today=december)
+
+    assert (done.unclear, done.booked, gateway.sent) == (1, 0, 0)
+    assert attempts(app, case_id) == []
+    found = open_exception_of(app, case_id)
+    assert facts_of(app, found.id)["problem"] == "found_other_amount_before_sending"
+    assert "DATEV already holds credit note number" in found.detail
+    assert "If this credit note was booked by hand" in found.detail
+    assert "Reject the credit note only if it must never count" in found.detail
+    assert "invoice" not in found.detail
+
+
+@pytest.mark.req("BK-05", "IN-10")
+def test_a_lost_answer_for_a_credit_note_is_looked_up_and_not_sent_again(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    case_id = credit_note(app, vendor, store)
+    losing = LosesTheAnswer(datev, booked=True)
+
+    done = book_approved(app, losing, cases=[case_id], live=always_live)
+    book_approved(app, losing, cases=[case_id], live=always_live)
+
+    assert (done.booked, done.found_by_lookup, done.unclear) == (1, 1, 0)
+    assert losing.sent == 1
+    assert len(bookings(fake)) == 1
+    case = case_of(app, case_id)
+    assert case.status is CaseStatus.BOOKED
+    assert case.datev_booking_ref == f"found:20260101:{vendor}:{case.document_number}"
+
+
+@pytest.mark.req("BK-05", "IN-10")
+def test_a_lost_answer_for_a_credit_note_datev_does_not_hold_sends_it_once_more(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    case_id = credit_note(app, vendor, store)
+
+    first = book_approved(
+        app, LosesTheAnswer(datev, booked=False), cases=[case_id], live=always_live
+    )
+    second = book_approved(app, datev, cases=[case_id], live=always_live)
+
+    assert (first.not_sent, first.booked) == (1, 0)
+    assert second.booked == 1
+    assert len(bookings(fake)) == 1
+    assert [a.outcome for a in attempts(app, case_id)] == ["not_sent", "booked"]
+
+
+@pytest.mark.req("BK-05", "IN-10", "EX-01")
+def test_a_lost_answer_for_a_credit_note_with_another_amount_in_datev_goes_to_a_person(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    case_id = credit_note(app, vendor, store)
+    gateway = BookedByHand(datev)
+    with unit_of_work(app, BOOKING_ACTOR) as db:
+        _open_attempt(db, case_id)
+    gateway.book_by_hand(vendor, number_of(app, case_id), "119.00", date(2026, 11, 2))
+
+    done = book_approved(app, gateway, cases=[case_id], live=always_live, today=december)
+
+    assert (done.unclear, done.booked, gateway.sent) == (1, 0, 0)
+    found = open_exception_of(app, case_id)
+    assert found.detail.startswith("ARGUS sent this credit note to DATEV")
+    assert "EUR 119.00" in found.detail
+    assert "invoice" not in found.detail
+
+
+@pytest.mark.req("BK-05", "EX-01")
+def test_a_refused_credit_note_says_credit_note(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    case_id = credit_note(app, vendor, store)
+    fake.put("/_fake/closed-until", json={"date": "2026-11-30"})
+
+    done = book_approved(app, datev, cases=[case_id], live=always_live)
+
+    assert done.refused == 1
+    found = open_exception_of(app, case_id)
+    assert "the period of the credit note date 02.11.2026 is closed" in found.detail
+    assert "a credit note booked by hand" in found.detail
+
+
+def test_nothing_is_sent_for_a_credit_note_in_shadow_mode(
+    app: Engine,
+    owner: Engine,
+    fake: TestClient,
+    datev: DatevConnectGateway,
+    vendor: str,
+    store: Any,
+) -> None:
+    case_id = credit_note(app, vendor, store)
+    set_mode(owner, IntakeMode.SHADOW)
+
+    book_approved(app, datev, cases=[case_id])  # the database says shadow, the default
+
+    assert bookings(fake) == []
+    assert attempts(app, case_id) == []
+    assert case_of(app, case_id).status is CaseStatus.APPROVED
+
+
+# ---------------------------------------------- a booked credit note in the payment run
+
+
+def _runs_of_this_file() -> Iterator[PaymentRunDate]:
+    # Far ahead of the runs other test files build, so no two tests build the same run.
+    year, month = 2045, 1
+    while True:
+        yield from runs_in_month(year, month)
+        year, month = (year + 1, 1) if month == 12 else (year, month + 1)
+
+
+_RUNS = _runs_of_this_file()
+
+
+def next_run(app: Engine) -> BuiltRun:
+    run = next(_RUNS)
+    built = build_due_run(app, run.handover)
+    assert built is not None
+    return built
+
+
+def why_in(built: BuiltRun, case_id: int) -> str:
+    for d in built.taken:
+        if d.case_id == case_id and d.taken is not None:
+            return f"taken:{d.taken.value}"
+    for d in built.left_out:
+        if d.case_id == case_id and d.left_out is not None:
+            return f"left:{d.left_out.value}"
+    raise AssertionError(f"case {case_id} is not in the run")
+
+
+@pytest.mark.req("BK-05", "PY-07")
+def test_a_booked_credit_note_goes_into_the_next_run_with_an_invoice_of_its_vendor(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    """End to end: approve, book in DATEV, build the run (the netting itself is #48)."""
+    invoice = approved_case(app, vendor, store)
+    note = credit_note(app, vendor, store)
+
+    done = book_approved(app, datev, cases=[invoice, note], live=always_live)
+    assert done.booked == 2
+    built = next_run(app)
+
+    assert why_in(built, invoice) == "taken:overdue"
+    assert why_in(built, note) == "taken:credit_note"
+    assert case_of(app, note).status is CaseStatus.IN_PAYMENT_RUN
+    with app.connect() as connection:
+        trail = case_trail(connection, note)
+    assert trail is not None
+    said = [step.what for step in trail.steps]
+    assert any(s.startswith("ARGUS sent the booking of credit note ") for s in said), said
+    assert any(s.startswith("ARGUS took the credit note into the ") for s in said), said
+
+
+@pytest.mark.req("BK-05", "PY-07")
+def test_a_booked_credit_note_with_no_invoice_of_its_vendor_in_the_run_stays_in_the_pool(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    note = credit_note(app, vendor, store)
+    assert book_approved(app, datev, cases=[note], live=always_live).booked == 1
+
+    built = next_run(app)
+
+    assert why_in(built, note) == "left:waits_for_invoice"
+    assert case_of(app, note).status is CaseStatus.BOOKED
+    with app.connect() as connection:
+        paid: int = connection.execute(
+            text("select count(*) from payment_run_item where case_id = :id"), {"id": note}
+        ).scalar_one()
+    assert paid == 0

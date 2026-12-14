@@ -163,6 +163,48 @@ def test_each_booking_event_reads_as_a_sentence(
     assert describe(event, None, None, details) == sentence
 
 
+CREDIT_NOTE_SENTENCES = [
+    (
+        "datev_booking_sent",
+        {
+            "document_number": "GS-1",
+            "vendor_account": "70001",
+            "gl_account": "4930",
+            "tax_key": "9",
+        },
+        "ARGUS sent the booking of credit note GS-1 to DATEV: vendor account 70001, G/L account"
+        " 4930 with tax key 9",
+    ),
+    (
+        "datev_booking_refused",
+        {"refusal": "duplicate_document_number"},
+        "DATEV refused the booking: it already holds the credit note number",
+    ),
+    ("datev_booking_unclear", {}, "DATEV holds the credit note number with another amount"),
+    (
+        "payment_run_case_added",
+        {
+            "run_kind": "mid_month",
+            "planned_on": "2026-11-15",
+            "handover_on": "2026-11-13",
+            "reason": "credit_note",
+        },
+        "ARGUS took the credit note into the mid month run, November 2026 (planned 15.11.2026,"
+        " hand over to Wise on 13.11.2026): a credit note, offset against the vendor's invoice"
+        " in this run",
+    ),
+    ("payment_run_case_left_out", {}, "A payment run left the credit note in the pool"),
+]
+
+
+@pytest.mark.req("NF-01", "BK-05")
+@pytest.mark.parametrize(("event", "details", "sentence"), CREDIT_NOTE_SENTENCES)
+def test_booking_and_run_steps_of_a_credit_note_say_credit_note(
+    event: str, details: dict[str, object], sentence: str
+) -> None:
+    assert describe(event, None, None, details, credit_note=True) == sentence
+
+
 @pytest.mark.req("NF-01", "PR-04")
 def test_a_blank_tax_key_confirmed_on_purpose_says_so() -> None:
     entered = {"gl_account": "4930", "tax_key": "", "source": "person"}

@@ -26,6 +26,7 @@ from argus.datev.gateway import (
     RejectionReason,
 )
 from argus.datev.models import (
+    FIRST_VENDOR_ACCOUNT,
     Account,
     BankAccount,
     Booking,
@@ -38,7 +39,6 @@ from argus.datev.models import (
 log = logging.getLogger(__name__)
 
 API_ROOT = "/datev/api/accounting/v1"
-FIRST_VENDOR_ACCOUNT = 70000
 
 # Every request the gateway may send. Anything else is refused before it leaves
 # ARGUS, so there is no way to create or change an account (VM-01, VM-04) or to

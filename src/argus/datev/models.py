@@ -11,6 +11,9 @@ from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+# Vendor accounts (Kreditoren) start here; customer accounts (Debitoren) lie below.
+FIRST_VENDOR_ACCOUNT = 70000
+
 
 class _Frozen(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -53,6 +56,10 @@ class Booking(_Frozen):
 
     Amounts are in EUR, positive and in cents at most, because DATEV rounds to cents.
     A credit note is marked by ``kind``, not by a sign.
+
+    A credit note to a customer names the invoice it corrects (AR-08). A supplier's credit note
+    (BK-05) names it when ARGUS knows it; ARGUS does not read that number from a credit note
+    yet, and DATEV does not need it (#45).
     """
 
     case_id: str = Field(min_length=1)
@@ -80,8 +87,12 @@ class Booking(_Frozen):
             raise ValueError("gross must equal net plus VAT")
         if (self.original_currency is None) != (self.original_gross is None):
             raise ValueError("original currency and original amount go together")
-        if self.kind is BookingKind.CREDIT_NOTE and not self.original_document_number:
-            raise ValueError("a credit note names the invoice it corrects")
+        if (
+            self.kind is BookingKind.CREDIT_NOTE
+            and self.account < FIRST_VENDOR_ACCOUNT
+            and not self.original_document_number
+        ):
+            raise ValueError("a credit note to a customer names the invoice it corrects")
         if (
             self.service_period_start
             and self.service_period_end
