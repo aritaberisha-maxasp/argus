@@ -78,6 +78,8 @@ class Booking(_Frozen):
     original_currency: str | None = None
     original_gross: Decimal | None = Field(default=None, gt=0, decimal_places=2)
     voucher_link: str | None = None
+    # The e-invoice XML of the voucher, for an XRechnung, ZUGFeRD or Factur-X invoice (#42).
+    xml_link: str | None = None
     original_document_number: str | None = None
     description: str = Field(default="", max_length=60)
 
@@ -85,6 +87,8 @@ class Booking(_Frozen):
     def _check(self) -> Self:
         if self.net + self.vat != self.gross:
             raise ValueError("gross must equal net plus VAT")
+        if self.xml_link is not None and not self.voucher_link:
+            raise ValueError("an XML link comes with the voucher link")
         if (self.original_currency is None) != (self.original_gross is None):
             raise ValueError("original currency and original amount go together")
         if (

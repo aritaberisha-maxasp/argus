@@ -110,6 +110,9 @@ class IntakeRun:
     second_sweep: SweepResult
     emails: tuple[IntakeEmail, ...]
     steps_after_first_sweep: dict[int, str]  # mailbox_email.id to step, before any stand in
+    # invoice_case.id to status right after both sweeps. Some scenarios take a case further
+    # (AC-2 books E01, AC-3 books E05), so a check on what intake did reads this one.
+    case_status_after_intake: dict[int, str]
 
 
 def _message_id(raw: bytes) -> str:
@@ -210,4 +213,9 @@ def _sweep_twice(app: Engine, documents: DocumentStore, datev: DatevConnectGatew
                 folder=folders.get(row.graph_message_id),
             )
         )
-    return IntakeRun(first, second, tuple(emails), steps)
+    with app.connect() as connection:
+        statuses = {
+            row.id: row.status
+            for row in connection.execute(text("select id, status::text from invoice_case"))
+        }
+    return IntakeRun(first, second, tuple(emails), steps, statuses)
