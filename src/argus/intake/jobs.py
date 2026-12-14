@@ -384,7 +384,13 @@ def services_from_env(
         # The payment run is the sweep's job only, never the removal's (#47). A stop notice goes
         # to the reminder address with the notice call the sweep already has (#56).
         payments = (
-            Payments(graph if graph.forward_to else None) if calls == SWEEP_JOB_CALLS else None
+            Payments(
+                graph if graph.forward_to else None,
+                # The vendors' IBANs for the transfers (#48); without DATEV they wait.
+                datev=datev[0] if datev is not None else None,
+            )
+            if calls == SWEEP_JOB_CALLS
+            else None
         )
     except BaseException:
         resources.close()
