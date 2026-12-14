@@ -1,0 +1,257 @@
+"""Mark invoices as paid once Wise has sent the money (#51, PY-11, NF-01, NF-05).
+
+After the hand over (#50) Benjamin funds and releases the batch in Wise, and Wise sends the
+money. On every sweep ARGUS reads the status of each transfer it handed over and that Wise has
+not given its last word on yet, with ``GET /v1/transfers/{id}`` (on the allowlist since #43),
+outside any unit of work. Then, for each transfer whose status changed, in one unit of work:
+
+- the new status is recorded (``wise_transfer_status``); the database logs it on the trail of
+  every case of the transfer with the Wise transfer ID, the old and the new status;
+- **sent** (``outgoing_payment_sent``): every invoice and credit note of the transfer that is
+  still In payment run moves to Paid. The database allows that only after Wise said sent;
+- **cancelled, refunded or bounced back**: each invoice goes to the exception queue as
+  ``payment_failed`` with a plain sentence for Benjamin; he puts it back in the pool for the
+  next run. Each credit note goes straight back to Booked (the pool), so it is offset again
+  next time;
+- **still waiting** (not funded yet, processing): nothing changes;
+- **a status ARGUS does not know** is recorded and logged, never guessed: the cases stay as
+  they are.
+
+Only the cases still in the transfer's run are moved. A case that left the run (removed in Wise
+after a hold, #47, or back in the pool) may be in a later run with a transfer of its own, so a
+late status of the old transfer leaves it alone. If Wise says the old transfer was **sent**,
+the vendor may be paid twice: the run goes to the exception queue
+(``payment_handover_failed``, problem ``sent_after_leaving_run``) so Benjamin checks the later
+run before he funds it (review of PR 238).
+
+Once Wise reports sent or failed, ARGUS stops reading that transfer. In shadow mode, or without
+Wise, nothing is read. A case that is not In payment run any more (for example held after the
+hand over and waiting in the exception queue, #47) is left alone; its trail still shows the
+status. Logs hold IDs and counts only (NF-03).
+"""
+
+import logging
+from collections.abc import Collection
+from dataclasses import dataclass
+from datetime import date
+from typing import Any
+
+from sqlalchemy import Connection, Engine, text
+
+from argus.cases.model import CaseKind, CaseStatus, ExceptionReason
+from argus.cases.store import move_case, open_exception, unit_of_work
+from argus.intake.mode import is_live
+from argus.payments.handover import LOCK
+from argus.payments.run import RUN_ACTOR
+from argus.wise.client import WiseClient
+
+log = logging.getLogger("argus.payments.paid")
+
+SENT = "outgoing_payment_sent"
+FAILED = frozenset({"cancelled", "funds_refunded", "bounced_back"})
+WAITING = frozenset(
+    {
+        "incoming_payment_waiting",
+        "incoming_payment_initiated",
+        "processing",
+        "funds_converted",
+        "waiting_recipient_input_to_proceed",
+    }
+)
+
+
+def status_kind(status: str) -> str:
+    """sent, failed, waiting or unknown. The same list as the database's wise_status_kind
+    (migration 0035); a test compares them."""
+    if status == SENT:
+        return "sent"
+    if status in FAILED:
+        return "failed"
+    if status in WAITING:
+        return "waiting"
+    return "unknown"
+
+
+# What happened, for the sentence to Benjamin.
+FAILED_TEXT = {
+    "cancelled": "was cancelled in Wise",
+    "funds_refunded": "was cancelled in Wise and the money went back to Max ASP's balance",
+    "bounced_back": "bounced back from the vendor's bank",
+}
+
+
+def failed_text(status: str, wise_transfer_id: int, planned_on: date) -> str:
+    return (
+        f"Wise reports that the transfer for this invoice (Wise transfer {wise_transfer_id},"
+        f" payment run planned {planned_on:%d.%m.%Y}) {FAILED_TEXT[status]}, so the vendor"
+        " was not paid. Check why in Wise. Then put the invoice back in the pool, and the next"
+        " payment run pays it. To keep it from being paid, hold it once it is back in the pool."
+    )
+
+
+@dataclass
+class PaidPass:
+    read: int = 0  # transfers whose status ARGUS read
+    changed: int = 0  # transfers whose status changed
+    paid: int = 0  # cases marked paid
+    failed_cases: int = 0  # invoices to the exception queue, credit notes back to the pool
+    unknown: int = 0  # transfers with a status ARGUS does not know
+    left_run: int = 0  # cases Wise paid after they had left the run
+    failed: int = 0  # transfers ARGUS could not read or record
+
+
+# Transfers handed over whose last word from Wise is still to come.
+_OPEN = """
+    select w.id, w.wise_transfer_id, w.run_id, r.planned_on,
+           wise_transfer_last_status(w.id) as last_status
+    from wise_payment w
+    join payment_run r on r.id = w.run_id
+    where r.handed_over_at is not null and w.wise_transfer_id is not null
+      and not wise_transfer_final(w.id)
+    order by w.id
+"""
+
+
+def track_transfers(
+    engine: Engine, wise: WiseClient | None, *, runs: Collection[int] | None = None
+) -> PaidPass:
+    """One pass over every open transfer. ``runs`` limits it to these run IDs (tests share one
+    database)."""
+    result = PaidPass()
+    if wise is None or not is_live(engine):
+        return result
+    with engine.connect() as connection:
+        open_ = [r for r in connection.execute(text(_OPEN)) if runs is None or r.run_id in runs]
+    for payment in open_:
+        try:
+            status = str(wise.get_transfer(payment.wise_transfer_id).get("status") or "")
+        except Exception:
+            log.exception(
+                "The status of Wise transfer %s could not be read, the next sweep tries again",
+                payment.wise_transfer_id,
+            )
+            result.failed += 1
+            continue
+        result.read += 1
+        if not status or status == payment.last_status:
+            continue
+        try:
+            with unit_of_work(engine, RUN_ACTOR) as db:
+                _record(db, payment, status, result)
+        except Exception:
+            log.exception(
+                "The status of Wise transfer %s could not be recorded, the next sweep tries again",
+                payment.wise_transfer_id,
+            )
+            result.failed += 1
+    return result
+
+
+def _record(db: Connection, payment: Any, status: str, result: PaidPass) -> None:
+    db.execute(text(LOCK))
+    # The status row first: the database refuses a second one for the same status, and Paid
+    # needs it.
+    db.execute(
+        text("insert into wise_transfer_status (wise_payment_id, status) values (:p, :s)"),
+        {"p": payment.id, "s": status},
+    )
+    result.changed += 1
+    kind = status_kind(status)
+    if kind == "unknown":
+        result.unknown += 1
+        log.warning(
+            "Wise transfer %s has a status ARGUS does not know; its cases stay as they are",
+            payment.wise_transfer_id,
+        )
+        return
+    if kind == "waiting":
+        return
+    # Only the cases still in this transfer's run. A case that left it (removed in Wise after a
+    # hold, #47, or back in the pool) may sit in a later run with a transfer of its own, which
+    # this status says nothing about (review of PR 238).
+    rows = db.execute(
+        text(
+            "select c.id, c.kind, c.status::text as status, c.document_number,"
+            "       exists (select 1 from payment_run_item i where i.case_id = c.id"
+            "               and i.run_id = w.run_id and i.removed_at is null) as in_run"
+            " from wise_payment w"
+            " join payment_transfer_case l on l.transfer_id = w.transfer_id"
+            " join invoice_case c on c.id = l.case_id"
+            " where w.id = :p order by c.id for update of c"
+        ),
+        {"p": payment.id},
+    ).all()
+    left = [r for r in rows if not r.in_run]
+    if kind == "sent" and left:
+        _sent_after_leaving(db, payment, left)
+        result.left_run += len(left)
+    cases = [r for r in rows if r.in_run and r.status == CaseStatus.IN_PAYMENT_RUN.value]
+    for case in cases:
+        if kind == "sent":
+            move_case(db, case.id, expected=CaseStatus.IN_PAYMENT_RUN, to=CaseStatus.PAID)
+            result.paid += 1
+        elif case.kind == CaseKind.INCOMING_CREDIT_NOTE.value:
+            # Offset again in the next run, with its vendor's invoices.
+            move_case(db, case.id, expected=CaseStatus.IN_PAYMENT_RUN, to=CaseStatus.BOOKED)
+            result.failed_cases += 1
+        else:
+            open_exception(
+                db,
+                ExceptionReason.PAYMENT_FAILED,
+                failed_text(status, payment.wise_transfer_id, payment.planned_on),
+                case_id=case.id,
+                facts={
+                    "run_id": payment.run_id,
+                    "wise_transfer_id": payment.wise_transfer_id,
+                    "wise_status": status,
+                },
+            )
+            result.failed_cases += 1
+
+
+def sent_after_leaving_text(wise_transfer_id: int, planned_on: date, numbers: list[str]) -> str:
+    which = ", ".join(numbers) if numbers else "of this transfer"
+    return (
+        f"Wise reports that transfer {wise_transfer_id} of the payment run planned"
+        f" {planned_on:%d.%m.%Y} was sent to the vendor, but invoice {which} had already left"
+        " that run (removed in Wise or put back in the pool). The vendor may be paid twice."
+        " Check in ARGUS where the invoice is now: if a later run holds it, remove its transfer"
+        " in Wise before you fund that batch, or hold the invoice if that run is not handed over"
+        " yet. Then end this exception."
+    )
+
+
+def _sent_after_leaving(db: Connection, payment: Any, left: list[Any]) -> None:
+    """Wise sent money for cases that are no longer in the run: Benjamin checks for a second
+    payment before anything else is funded. A run level exception, once per transfer."""
+    fingerprint = f"payment_handover:{payment.run_id}:sent_after_leaving:{payment.wise_transfer_id}"
+    if db.execute(
+        text(
+            "select 1 from exception_item where reason::text = 'payment_handover_failed'"
+            " and facts ->> 'fingerprint' = :fp"
+        ),
+        {"fp": fingerprint},
+    ).first():
+        return
+    open_exception(
+        db,
+        ExceptionReason.PAYMENT_HANDOVER_FAILED,
+        sent_after_leaving_text(
+            payment.wise_transfer_id,
+            payment.planned_on,
+            [r.document_number for r in left if r.document_number],
+        ),
+        facts={
+            "run_id": payment.run_id,
+            "fingerprint": fingerprint,
+            "problem": "sent_after_leaving_run",
+            "wise_transfer_id": payment.wise_transfer_id,
+            "case_ids": [r.id for r in left],
+        },
+    )
+    log.warning(
+        "Wise sent transfer %s for %s cases that had left payment run %s",
+        payment.wise_transfer_id,
+        len(left),
+        payment.run_id,
+    )

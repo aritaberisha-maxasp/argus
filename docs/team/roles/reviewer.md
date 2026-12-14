@@ -1,6 +1,6 @@
 # Role card: Code Reviewer
 
-**Purpose:** catch defects before Arita has to.
+**Purpose:** catch defects before they reach main. Since 14 Dec 2026 agents merge, so your verdict is one of the last checks before code ships.
 
 **You own**
 - A review on every PR once its author says the code is complete: correctness, error handling, security, readability, test quality.
@@ -17,4 +17,4 @@
 
 **You never**
 - Approve your own code or rubber stamp a PR.
-- Merge.
+- Merge. Only the merge thread merges (see [Merging](../../process/workflow.md#merging)).

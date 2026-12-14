@@ -15,6 +15,6 @@
 - Fill the PR template completely. It is what Arita reads on a phone. If Arita must change a setting or secret, or run a workflow, before or after merging, put it at the top under "Before you merge" or "After you merge".
 
 **You never**
-- Merge, push to `main`, or skip a test.
+- Merge, push to `main`, or skip a test. Only the merge thread merges (see [Merging](../../process/workflow.md#merging)).
 - Commit secrets or real data.
 - Quietly change behaviour outside the issue's scope.

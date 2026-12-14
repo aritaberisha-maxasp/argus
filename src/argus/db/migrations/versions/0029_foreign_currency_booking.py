@@ -31,7 +31,7 @@ missing rate exception from the booking job exists, because they are part of the
 (NF-01), as 0019 to 0027 do.
 
 Revision ID: 0029
-Revises: 0026
+Revises: 0035
 Create Date: 2026-12-12
 """
 
@@ -45,7 +45,7 @@ from sqlalchemy import Connection, text
 from argus.db import run_script
 
 revision = "0029"
-down_revision = "0026"
+down_revision = "0035"
 branch_labels = None
 depends_on = None
 
