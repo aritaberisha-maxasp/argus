@@ -18,7 +18,7 @@ from argus.datev import (
     DatevUnavailable,
     RejectionReason,
 )
-from argus.datev.datevconnect import fiscal_year_id
+from argus.datev.datevconnect import XML_LINK_TYPE, fiscal_year_id
 from argus.datev.fake import DEFAULT_CLIENT_ID, create_fake_datev
 
 Handler = Callable[[httpx.Request], httpx.Response]
@@ -386,3 +386,34 @@ def test_an_outage_makes_datev_unavailable(fake: TestClient, gateway: DatevConne
 
     fake.put("/_fake/outage", json={"down": False})
     assert gateway.list_vendors()
+
+
+@pytest.mark.req("BK-03", "NF-02")
+def test_an_einvoice_booking_carries_the_link_to_its_xml(
+    fake: TestClient, gateway: DatevConnectGateway
+) -> None:
+    voucher = "https://argus.example/vouchers/" + "a" * 64
+    record = gateway.submit_booking(a_booking(voucher_link=voucher, xml_link=voucher + "/xml"))
+
+    [sent] = fake.get("/_fake/bookings").json()
+    information = sent["accounting_records"][0]["additional_information"]
+    assert {"type": XML_LINK_TYPE, "content": voucher + "/xml"} in information
+    assert record.booking.xml_link == voucher + "/xml"
+    assert record.booking.voucher_link == voucher
+
+
+@pytest.mark.req("BK-03")
+def test_a_booking_without_xml_sends_no_xml_link(
+    fake: TestClient, gateway: DatevConnectGateway
+) -> None:
+    record = gateway.submit_booking(a_booking())
+
+    [sent] = fake.get("/_fake/bookings").json()
+    types = [i["type"] for i in sent["accounting_records"][0]["additional_information"]]
+    assert types == ["argus_case_id"]
+    assert record.booking.xml_link is None
+
+
+def test_an_xml_link_comes_with_a_voucher_link() -> None:
+    with pytest.raises(ValueError, match="voucher"):
+        a_booking(voucher_link=None, xml_link="argus-document:sha256:test/xml")

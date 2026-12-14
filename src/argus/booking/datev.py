@@ -112,6 +112,7 @@ from argus.datev.gateway import (
     RejectionReason,
 )
 from argus.datev.models import Booking, BookingKind, Posting
+from argus.einvoice.parser import READER as EINVOICE_READER
 from argus.intake.accounts import ProposalSource, current_proposal
 from argus.intake.approvals import rate_missing_from
 from argus.intake.mode import is_live
@@ -123,8 +124,14 @@ log = logging.getLogger("argus.booking")
 
 BOOKING_ACTOR = Actor.system("datev-booking")
 # What a voucher link names: the stored original in ARGUS's locked document store, by its
-# SHA-256 (ADR 0002: DATEV points to the one original ARGUS keeps). #42 makes the link open it.
+# SHA-256 (ADR 0002: DATEV points to the one original ARGUS keeps). With the address of the ARGUS
+# app the link opens the original after Microsoft sign in (#42): ``<app>/vouchers/<sha256>``.
+# Without it, only in tests and stand ins, the link names the original without an address.
 VOUCHER_PREFIX = "argus-document:sha256:"
+VOUCHER_PATH = "/vouchers/"
+# The e-invoice XML of a voucher (#42, NF-02): the XML file itself for an XRechnung, the XML
+# embedded in the PDF for a ZUGFeRD or Factur-X invoice.
+XML_SUFFIX = "/xml"
 # Rejecting in the exception queue closes the case for good (code review of PR 226).
 REJECT_ONLY = (
     "Reject the invoice only if it must never be paid: that closes it for good, unbooked and "
@@ -141,35 +148,77 @@ DESCRIPTION_MAX = 60
 # ------------------------------------------------------------------------- the voucher
 
 
-def voucher_link(connection: Connection, case_id: int) -> str | None:
+_VOUCHER_SHA = """
+    select coalesce(
+      (select d.sha256 from invoice_reading r
+       join stored_document d on d.id = r.document_id
+       where r.case_id = :id and r.role = 'invoice'),
+      (select d.sha256 from case_document l
+       join stored_document d on d.id = l.document_id
+       where l.case_id = :id and d.kind = 'attachment'
+         and not exists (select 1 from invoice_reading r
+                         where r.case_id = :id and r.role = 'invoice'
+                           and r.document_id is null)
+       order by d.id limit 1),
+      (select d.sha256 from invoice_case c
+       join invoice_reading r on r.case_id = c.id and r.role = 'invoice'
+                             and r.document_id is null
+       join stored_document d on d.email_id = c.source_email_id and d.kind = 'email'
+       where c.id = :id))
+"""
+
+
+def voucher_sha256(connection: Connection, case_id: int) -> str | None:
+    """The SHA-256 of the stored original that is the case's voucher (BK-03), or None when
+    ARGUS holds nothing to link. The invoice file the reading stands on (#30), else a file
+    linked to the case, else, for an invoice written in the email itself, the stored email."""
+    sha: str | None = connection.execute(text(_VOUCHER_SHA), {"id": case_id}).scalar_one_or_none()
+    return sha
+
+
+def voucher_address(sha256: str, app_url: str | None = None, *, xml: bool = False) -> str:
+    """The link for a stored original: ``<app>/vouchers/<sha256>``, which opens it after sign in
+    (#42), with ``/xml`` for its e-invoice XML. Without the app's address, the link names the
+    original only (``argus-document:sha256:<sha256>``)."""
+    suffix = XML_SUFFIX if xml else ""
+    if app_url:
+        return f"{app_url.rstrip('/')}{VOUCHER_PATH}{sha256}{suffix}"
+    return f"{VOUCHER_PREFIX}{sha256}{suffix}"
+
+
+def voucher_link(connection: Connection, case_id: int, app_url: str | None = None) -> str | None:
     """The link to the stored original of the invoice, for the booking's voucher (BK-03), or
-    None when ARGUS holds nothing to link. The invoice file the reading stands on (#30), else a
-    file linked to the case, else, for an invoice written in the email itself, the stored
-    email. The one place the link is made, so #42 and the outgoing invoices (AR-06) reuse it."""
-    sha: str | None = connection.execute(
-        text(
-            """
-            select coalesce(
-              (select d.sha256 from invoice_reading r
-               join stored_document d on d.id = r.document_id
-               where r.case_id = :id and r.role = 'invoice'),
-              (select d.sha256 from case_document l
-               join stored_document d on d.id = l.document_id
-               where l.case_id = :id and d.kind = 'attachment'
-                 and not exists (select 1 from invoice_reading r
-                                 where r.case_id = :id and r.role = 'invoice'
-                                   and r.document_id is null)
-               order by d.id limit 1),
-              (select d.sha256 from invoice_case c
-               join invoice_reading r on r.case_id = c.id and r.role = 'invoice'
-                                     and r.document_id is null
-               join stored_document d on d.email_id = c.source_email_id and d.kind = 'email'
-               where c.id = :id))
-            """
-        ),
-        {"id": case_id},
-    ).scalar_one_or_none()
-    return f"{VOUCHER_PREFIX}{sha}" if sha else None
+    None when ARGUS holds nothing to link (see :func:`voucher_sha256`). The one place the link
+    is made, so the outgoing invoices (AR-06) reuse it. ``app_url`` is the address of the ARGUS
+    app (``ARGUS_APP_URL``); with it the link opens the original after sign in (#42)."""
+    sha = voucher_sha256(connection, case_id)
+    return voucher_address(sha, app_url) if sha else None
+
+
+def is_einvoice(connection: Connection, case_id: int) -> bool:
+    """Whether the case was read from an e-invoice XML (XRechnung, ZUGFeRD, Factur-X), which
+    then is part of its voucher (NF-02)."""
+    return bool(
+        connection.execute(
+            text(
+                "select exists (select 1 from invoice_reading where case_id = :id"
+                " and role = 'invoice' and document_id is not null"
+                " and reading ->> 'reader' = :reader)"
+            ),
+            {"id": case_id, "reader": EINVOICE_READER},
+        ).scalar_one()
+    )
+
+
+def xml_link(connection: Connection, case_id: int, app_url: str | None = None) -> str | None:
+    """The link to the e-invoice XML of the case's voucher (#42, NF-02), or None when the case
+    is not an e-invoice. For an XRechnung the voucher is the XML file itself; for a ZUGFeRD or
+    Factur-X PDF it is the XML embedded in it. Both open at the voucher's address plus
+    ``/xml``."""
+    sha = voucher_sha256(connection, case_id)
+    if sha is None or not is_einvoice(connection, case_id):
+        return None
+    return voucher_address(sha, app_url, xml=True)
 
 
 # ----------------------------------------------------------------- what gets booked
@@ -265,11 +314,15 @@ def _booking_error(detail: str, problem: str, **facts: Any) -> Problem:
 
 
 def prepare(
-    connection: Connection, case_id: int, rate: WiseRate | None = None
+    connection: Connection,
+    case_id: int,
+    rate: WiseRate | None = None,
+    app_url: str | None = None,
 ) -> Prepared | Problem:
     """What ARGUS would send to DATEV for this approved invoice or credit note, or why it
     cannot. Reads only. A case in another currency than EUR needs ``rate``, the Wise rate of
-    now, and is converted to EUR at it (#44)."""
+    now, and is converted to EUR at it (#44). ``app_url`` is the address of the ARGUS app, for
+    voucher links that open the original (#42)."""
     row = connection.execute(text(_CASE), {"id": case_id}).mappings().one()
     currency = (row["currency"] or "").strip().upper()
     if currency != "EUR" and (rate is None or rate.currency != currency):
@@ -318,7 +371,7 @@ def prepare(
             "approval yet. Nothing was sent to DATEV. " + reject_only,
             {"proposal_id": proposal.id, "gl_account": proposal.gl_account},
         )
-    link = voucher_link(connection, case_id)
+    link = voucher_link(connection, case_id, app_url)
     if link is None:
         return _booking_error(
             f"ARGUS cannot book this {what}: it holds no stored {what} file to attach as the "
@@ -391,6 +444,7 @@ def prepare(
             gross=from_cents(gross),
             due_date=_day(_value(fields, "due_date")),
             voucher_link=link,
+            xml_link=xml_link(connection, case_id, app_url),
             description=(_value(fields, "issuer_name") or "")[:DESCRIPTION_MAX],
             original_currency=original.currency if original else None,
             original_gross=from_cents(abs(original.gross_minor)) if original else None,
@@ -521,18 +575,20 @@ def book_approved(
     today: Callable[[], date] = date.today,
     rates: RateSource | None = None,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    app_url: str | None = None,
 ) -> BookingPass:
     """Book every approved incoming invoice and credit note once (#41, #44, #45). Runs at the
     end of every live sweep, after the approval requests. A case that fails is logged and
     retried by the next pass. ``cases`` limits the pass to these case IDs (tests share one
     database). ``rates`` reads the Wise rate for a case in another currency than EUR; without
-    it such cases wait (#44)."""
+    it such cases wait (#44). ``app_url`` is the address of the ARGUS app (``ARGUS_APP_URL``):
+    with it every voucher link opens the stored original after sign in (#42)."""
     result = BookingPass()
     with engine.connect() as connection:
         work = _work(connection, cases)
     for item in work:
         try:
-            _book_one(engine, datev, item, result, live, today, rates, now)
+            _book_one(engine, datev, item, result, live, today, rates, now, app_url)
         except Exception:
             # The case ID only (NF-03).
             log.exception("Booking case %s failed, the next sweep retries", item.case_id)
@@ -566,6 +622,7 @@ def _book_one(
     today: Callable[[], date],
     rates: RateSource | None = None,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    app_url: str | None = None,
 ) -> None:
     if item.booked_attempt is not None:
         # DATEV booked it, but the case was elsewhere when the answer came in.
@@ -588,7 +645,7 @@ def _book_one(
         if item.rate_exception is not None and not _rate_came(engine, item, result):
             return
     with engine.connect() as connection:
-        prepared = prepare(connection, item.case_id, rate)
+        prepared = prepare(connection, item.case_id, rate, app_url)
     if isinstance(prepared, Problem):
         with unit_of_work(engine, BOOKING_ACTOR) as db:
             open_exception(
@@ -767,13 +824,14 @@ def _record_found(engine: Engine, case_id: int, prepared: Prepared, reference: s
                     insert into datev_booking (case_id, proposal_id, decision_id, vendor_account,
                                                gl_account, tax_key, document_number,
                                                document_date, net_minor, vat_minor, gross_minor,
-                                               due_date, voucher_link, outcome, reference,
+                                               due_date, voucher_link, xml_link, outcome,
+                                               reference,
                                                found_by_lookup, found_before_sending,
                                                original_currency, original_net_minor,
                                                original_vat_minor, original_gross_minor,
                                                wise_rate, wise_rate_time)
                     values (:case_id, :proposal_id, :decision_id, :vendor, :gl, :tax_key,
-                            :number, :day, :net, :vat, :gross, :due, :voucher, 'booked',
+                            :number, :day, :net, :vat, :gross, :due, :voucher, :xml, 'booked',
                             :reference, true, true, :original_currency, :original_net,
                             :original_vat, :original_gross, :wise_rate, :wise_rate_time)
                     """
@@ -807,6 +865,7 @@ def _attempt_values(case_id: int, prepared: Prepared) -> dict[str, Any]:
         "gross": sign * to_cents(booking.gross),
         "due": booking.due_date,
         "voucher": booking.voucher_link,
+        "xml": booking.xml_link,
         "original_currency": original.currency if original else None,
         "original_net": original.net_minor if original else None,
         "original_vat": original.vat_minor if original else None,
@@ -827,11 +886,12 @@ def _start(engine: Engine, case_id: int, prepared: Prepared) -> int | None:
                     insert into datev_booking (case_id, proposal_id, decision_id, vendor_account,
                                                gl_account, tax_key, document_number,
                                                document_date, net_minor, vat_minor, gross_minor,
-                                               due_date, voucher_link, original_currency,
+                                               due_date, voucher_link, xml_link,
+                                               original_currency,
                                                original_net_minor, original_vat_minor,
                                                original_gross_minor, wise_rate, wise_rate_time)
                     values (:case_id, :proposal_id, :decision_id, :vendor, :gl, :tax_key,
-                            :number, :day, :net, :vat, :gross, :due, :voucher,
+                            :number, :day, :net, :vat, :gross, :due, :voucher, :xml,
                             :original_currency, :original_net, :original_vat, :original_gross,
                             :wise_rate, :wise_rate_time)
                     returning id

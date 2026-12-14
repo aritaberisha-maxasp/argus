@@ -39,6 +39,8 @@ from argus.datev.models import (
 log = logging.getLogger(__name__)
 
 API_ROOT = "/datev/api/accounting/v1"
+# How a booking carries the link to its e-invoice XML (#42), an assumption until #2.
+XML_LINK_TYPE = "argus_einvoice_xml"
 
 # Every request the gateway may send. Anything else is refused before it leaves
 # ARGUS, so there is no way to create or change an account (VM-01, VM-04) or to
@@ -324,7 +326,12 @@ def _record_json(booking: Booking) -> dict[str, Any]:
         "document_link": booking.voucher_link,
         "original_document_field1": booking.original_document_number,
         "posting_description": booking.description,
-        "additional_information": [{"type": "argus_case_id", "content": booking.case_id}],
+        "additional_information": [
+            {"type": "argus_case_id", "content": booking.case_id},
+            # The e-invoice XML next to the voucher (#42). Where DATEV really takes it is open
+            # on #2; until then it travels as additional information.
+            *([{"type": XML_LINK_TYPE, "content": booking.xml_link}] if booking.xml_link else []),
+        ],
     }
 
 
@@ -335,11 +342,9 @@ def _booking_from_record(record: dict[str, Any]) -> Booking:
     account = int(record["account_number"])
     is_vendor = account >= FIRST_VENDOR_ACCOUNT
     is_invoice = (record["debit_credit_identifier"] == "H") == is_vendor
-    case_ids = [
-        info["content"]
-        for info in record.get("additional_information", [])
-        if info.get("type") == "argus_case_id"
-    ]
+    information = record.get("additional_information", [])
+    case_ids = [info["content"] for info in information if info.get("type") == "argus_case_id"]
+    xml_links = [info["content"] for info in information if info.get("type") == XML_LINK_TYPE]
     return Booking(
         case_id=case_ids[0] if case_ids else "unknown",
         kind=BookingKind.INVOICE if is_invoice else BookingKind.CREDIT_NOTE,
@@ -357,6 +362,7 @@ def _booking_from_record(record: dict[str, Any]) -> Booking:
         original_currency=record.get("currency_code_original"),
         original_gross=record.get("amount_original"),
         voucher_link=record.get("document_link"),
+        xml_link=xml_links[0] if xml_links else None,
         original_document_number=record.get("original_document_field1"),
         description=record.get("posting_description", ""),
     )

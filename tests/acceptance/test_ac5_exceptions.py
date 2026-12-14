@@ -66,7 +66,9 @@ def test_e01_from_a_known_vendor_with_an_approver_is_matched_and_carries_on(
     app: Engine, intake_run: IntakeRun
 ) -> None:
     [case] = cases_of(app, intake_run, "E01")
-    assert (case["status"], case["partner_account"], case["open"]) == ("received", "70001", [])
+    # AC-2 takes E01 on to approval and booking, so the status is the one intake left.
+    status = intake_run.case_status_after_intake[case["id"]]
+    assert (status, case["partner_account"], case["open"]) == ("received", "70001", [])
 
 
 @pytest.mark.req("AC-5", "PR-05", "VM-04")
