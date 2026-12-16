@@ -5,7 +5,7 @@
 #
 # Both downloads are pinned by checksum. To move to a new XRechnung release, change the three
 # CONFIG_ values; the release notes of the configuration say which XRechnung version it checks.
-FROM eclipse-temurin:21-jdk AS fetch
+FROM public.ecr.aws/docker/library/eclipse-temurin:21-jdk AS fetch
 
 # The validator engine, from Maven Central (de.kosit:validationtool).
 ARG VALIDATOR_VERSION=1.5.0
@@ -25,7 +25,7 @@ ADD --checksum=sha256:${CONFIG_SHA256} \
 RUN mkdir /fetch/config && cd /fetch/config && jar xf ../config.zip \
     && chmod 0644 /fetch/validator.jar && chmod -R a+rX /fetch/config
 
-FROM eclipse-temurin:21-jre
+FROM public.ecr.aws/docker/library/eclipse-temurin:21-jre
 
 COPY --from=fetch /fetch/validator.jar /opt/kosit/validator.jar
 COPY --from=fetch /fetch/config /opt/kosit/config
