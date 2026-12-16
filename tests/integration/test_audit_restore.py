@@ -143,6 +143,15 @@ def lost(owner: Engine, app: Engine, database_url: str, tmp_path: Path) -> Itera
 STOPPED = datetime.now(UTC) + timedelta(minutes=5)
 
 
+def lost_copies_folder(lost: Lost, folder: Path, *, only_first: bool = False) -> Path:
+    """The copies as files, as the runbook downloads them."""
+    folder.mkdir()
+    names = sorted(lost.store.names())
+    for name in names[:1] if only_first else names:
+        (folder / name.removeprefix("audit-log/")).write_bytes(lost.store.read(name))
+    return folder
+
+
 @pytest.mark.req("NF-01", "NF-05")
 def test_lost_events_come_back_and_the_chain_matches_the_copies(lost: Lost) -> None:
     engine = lost.owner()
@@ -264,6 +273,29 @@ def test_the_database_itself_refuses_an_event_that_does_not_match_its_hash(lost:
 
 
 @pytest.mark.req("NF-01")
+def test_the_database_itself_refuses_an_event_that_does_not_point_to_the_one_before(
+    lost: Lost,
+) -> None:
+    events = [e for e in lost.copies[-1].events if e["chain_seq"] > lost.backup_last]
+    events[0] = {**events[0], "prev_hash": "ab" * 32}
+    engine = lost.owner()
+    try:
+        with (
+            engine.begin() as connection,
+            pytest.raises(DBAPIError, match=rf"event {lost.backup_last + 1} does not point"),
+        ):
+            connection.execute(
+                text(
+                    "select audit_restore_events(cast(:events as jsonb), array['x.jsonl'],"
+                    " 'tester', now())"
+                ),
+                {"events": "[" + ", ".join(dumps_exact(e) for e in events) + "]"},
+            )
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.req("NF-01")
 def test_it_refuses_when_argus_wrote_to_the_restored_database_first(lost: Lost) -> None:
     app = lost.app()
     try:
@@ -280,19 +312,65 @@ def test_it_refuses_when_argus_wrote_to_the_restored_database_first(lost: Lost) 
         engine.dispose()
 
 
+def database_now(engine: Engine) -> datetime:
+    with engine.connect() as connection:
+        now: datetime = connection.execute(text("select clock_timestamp()")).scalar_one()
+    return now
+
+
 @pytest.mark.req("NF-01")
-def test_it_refuses_a_database_with_events_newer_than_every_copy(lost: Lost) -> None:
-    only_first = [lost.copies[0]]
+def test_a_restore_newer_than_every_copy_has_nothing_to_bring_back(
+    lost: Lost,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """After a point in time restore the database holds events the nightly copy has not taken
+    yet, all from before the old database stopped. Nothing to bring back, but the lost window
+    is still printed for #117 (review of PR 243)."""
+    folder = lost_copies_folder(lost, tmp_path / "copies", only_first=True)
     app = lost.app()
     try:
-        add_events(app, 1)
+        add_events(app, 2)  # written before the old database stopped, not copied yet
     finally:
         app.dispose()
     engine = lost.owner()
     try:
-        with pytest.raises(RestoreRefused, match=r"events that are not in the copies"):
-            restore_events(engine, only_first, run_by=BY, stopped_at=STOPPED)
+        before = last_seq(engine)
+        result = restore_events(engine, lost.copies[:1], run_by=BY, stopped_at=STOPPED)
+        assert result.ok and result.written == 0 and result.own_event_seq is None
+        assert result.plan.newer_than_copies == 2
+        assert last_seq(engine) == before
     finally:
+        engine.dispose()
+
+    monkeypatch.setenv("ARGUS_DATABASE_URL", lost.url)
+    args = ["--audit-copy", str(folder), "--stopped-at", STOPPED.isoformat(), "--by", BY]
+    assert main(args) == 0
+    out = capsys.readouterr().out
+    first = lost.backup_last + 1
+    assert (
+        f"brought back: nothing, the restore is newer than every copy (events {first} to "
+        f"{first + 1} are in the restore but in no copy yet)"
+    ) in out
+    assert "lost window: " in out
+    assert "restore of audit events: done" in out
+
+
+@pytest.mark.req("NF-01")
+def test_events_written_after_the_old_database_stopped_are_refused(lost: Lost) -> None:
+    engine = lost.owner()
+    app = lost.app()
+    try:
+        add_events(app, 1)  # before the stop
+        stopped = database_now(engine)
+        add_events(app, 1)  # after the stop: ARGUS ran on the restored database
+        before = _snapshot_count(engine)
+        with pytest.raises(RestoreRefused, match=rf"events from {lost.backup_last + 2} on"):
+            restore_events(engine, lost.copies[:1], run_by=BY, stopped_at=stopped)
+        assert _snapshot_count(engine) == before
+    finally:
+        app.dispose()
         engine.dispose()
 
 

@@ -66,6 +66,9 @@ class RestorePlan:
     """The copied events newer than the restore, in chain order."""
     files: list[str] = field(default_factory=list)
     """The copy files those events come from."""
+    newer_than_copies: int = 0
+    """Events in the restore that no copy holds yet, all from before the old database stopped
+    (after a point in time restore). Nothing to bring back then."""
 
 
 @dataclass(frozen=True)
@@ -155,7 +158,9 @@ def _time(value: object) -> datetime | None:
     return None
 
 
-def plan_restore(connection: Connection, copies: Sequence[AuditCopy]) -> RestorePlan:
+def plan_restore(
+    connection: Connection, copies: Sequence[AuditCopy], stopped_at: datetime
+) -> RestorePlan:
     """Check the copies against the restored database and work out what to bring back.
     Reads only. Raises :class:`RestoreRefused` when anything does not fit."""
     if not copies:
@@ -192,24 +197,38 @@ def plan_restore(connection: Connection, copies: Sequence[AuditCopy]) -> Restore
     first_copied = ordered[0].header.first_seq
     last_copied = ordered[-1].header.last_seq
 
+    newer_than_copies = 0
     if last_seq > last_copied:
+        # Events in the restore that no copy holds yet. After a point in time restore that is
+        # normal: the copies run at night, the restore point is later (review of PR 243).
+        # Events written after the old database stopped, or a restore of events before, mean
+        # the restored database was used: refused.
         already = connection.execute(
             text(
-                "select chain_seq from audit_event where chain_seq = :next"
+                "select min(chain_seq) from audit_event where chain_seq > :last"
                 " and event_type = 'audit_events_restored'"
             ),
-            {"next": last_copied + 1},
+            {"last": last_copied},
         ).scalar()
         if already is not None:
             raise RestoreRefused(
                 f"the copied events were already brought back (event {already} records it), "
                 "nothing to do"
             )
-        raise RestoreRefused(
-            f"the database has events up to {last_seq}, but the copies end at event "
-            f"{last_copied}: the database has events that are not in the copies. Was ARGUS "
-            "started again on the restored database? Nothing was written"
-        )
+        after_stop = connection.execute(
+            text(
+                "select min(chain_seq) from audit_event"
+                " where chain_seq > :last and occurred_at > :stopped"
+            ),
+            {"last": last_copied, "stopped": stopped_at},
+        ).scalar()
+        if after_stop is not None:
+            raise RestoreRefused(
+                f"the database has events from {after_stop} on that were written after the old "
+                f"database stopped ({_utc(stopped_at)}) and are not in the copies: ARGUS was "
+                "started again on the restored database. Nothing was written"
+            )
+        newer_than_copies = last_seq - last_copied
 
     # Every event that is both in the restore and in a copy must be the same event.
     overlap_last = min(last_seq, last_copied)
@@ -263,6 +282,7 @@ def plan_restore(connection: Connection, copies: Sequence[AuditCopy]) -> Restore
         matched=matched,
         events=events,
         files=files,
+        newer_than_copies=newer_than_copies,
     )
 
 
@@ -313,7 +333,7 @@ def restore_events(
     own_event: int | None = None
     try:
         with engine.begin() as connection:
-            plan = plan_restore(connection, copies)
+            plan = plan_restore(connection, copies, stopped_at)
             for when, what in (
                 (plan.newest_copied_at, "the newest copied event"),
                 (plan.restored_last_at, "the last event in the restore"),
@@ -382,6 +402,13 @@ def report_lines(result: RestoreResult, *, dry_run: bool = False) -> list[str]:
         verb = "would bring back" if dry_run else "brought back"
         lines.append(
             f"{verb}: {_span(first, last)} ({len(plan.events)}) from " + ", ".join(plan.files)
+        )
+    elif plan.newer_than_copies:
+        first = plan.copied_last_seq + 1
+        verb = "is" if first == plan.restored_last_seq else "are"
+        lines.append(
+            "brought back: nothing, the restore is newer than every copy "
+            f"({_span(first, plan.restored_last_seq)} {verb} in the restore but in no copy yet)"
         )
     else:
         lines.append("brought back: nothing, the restore holds every copied event")

@@ -136,3 +136,13 @@ def test_exact_json_writes_like_the_standard_library_otherwise() -> None:
     assert dumps_exact(Decimal("1E+2")) == "100"
     with pytest.raises(ValueError, match="NaN"):
         dumps_exact(Decimal("NaN"))
+
+
+@pytest.mark.req("NF-01")
+def test_line_separators_inside_a_string_do_not_split_the_event() -> None:
+    """Only a newline ends a line. A file name with U+2028 or a form feed must not make the
+    whole night's copy unreadable (review of PR 243)."""
+    odd = "a\u2028b\u2029c\x0cd\x1ce\x85f"
+    record = event_record({**row(1), "details": {"file": odd}})
+    copy = decode(name_for(NIGHT), encode(CopyHeader(NIGHT, 1, 1, 1, "00"), [record]))
+    assert copy.events[0]["details"]["file"] == odd

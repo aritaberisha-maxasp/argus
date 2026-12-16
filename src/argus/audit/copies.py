@@ -167,7 +167,10 @@ def decode(name: str, data: bytes) -> AuditCopy:
     """Read a copy. Raises :class:`CopyUnreadable` if the file is not one, so the check can
     report it instead of stopping."""
     try:
-        lines = data.decode("utf-8").splitlines()
+        # Only "\n" ends a line. splitlines() would also split inside a JSON string on
+        # characters such as U+2028 or a form feed, which encode() writes as they are.
+        whole = data.decode("utf-8")
+        lines = whole.split("\n") if whole else []
         first = json.loads(lines[0])
         if first.get("format") != FORMAT or first.get("version") != VERSION:
             raise CopyUnreadable(f"{name} is not an audit copy of version {VERSION}")
