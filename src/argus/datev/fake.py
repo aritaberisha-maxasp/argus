@@ -12,7 +12,9 @@ the way DATEV fails: a closed period or DATEV not answering. ``/_fake/creditors`
 stands in for Benjamin creating a vendor account in DATEV by hand, so a test can show
 that ARGUS carries on by itself once the vendor exists (#35, VM-03).
 ``/_fake/creditors/{number}/bank-accounts`` stands in for Benjamin changing a vendor's bank
-details in DATEV (#36, VM-04). ARGUS itself never calls either: the gateway's allow list
+details in DATEV (#36, VM-04). ``/_fake/slow`` makes the fake slow the way DATEV may be while it
+works through a batch: it takes a booking but lists it in the account postings only once the
+test says the batch is done (#228). ARGUS itself never calls either: the gateway's allow list
 only knows the DATEVconnect paths.
 
 Run it with ``uvicorn argus.datev.fake:app_from_env --factory`` or with Docker,
@@ -57,6 +59,9 @@ class _State:
     added_creditors: dict[int, dict[str, Any]] = field(default_factory=dict)
     # The fiscal years set up in DATEV, by their ID (20260101). None means every year (#37).
     fiscal_years: set[str] | None = None
+    # Slow mode (#228): bookings taken but not listed in the account postings yet.
+    slow: bool = False
+    not_shown_yet: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def creditors(self) -> dict[int, dict[str, Any]]:
@@ -67,6 +72,8 @@ class _State:
         self.down = False
         self.added_creditors.clear()
         self.fiscal_years = None
+        self.slow = False
+        self.not_shown_yet.clear()
         self.sequences.clear()
         self.postings = [dict(p) for p in self.seed.postings]
 
@@ -148,6 +155,12 @@ class _NewCreditor(BaseModel):
 
 class _FiscalYears(BaseModel):
     open: list[str]
+
+
+class _Slow(BaseModel):
+    """``slow``: take bookings, list them later. Turning it off lists every booking taken."""
+
+    slow: bool
 
 
 def create_fake_datev(
@@ -273,7 +286,8 @@ def create_fake_datev(
         # (#37). An assumption about DATEVconnect until #2 settles it (#45).
         is_vendor = account >= FIRST_VENDOR_ACCOUNT
         credit_note = record.get("debit_credit_identifier") == ("S" if is_vendor else "H")
-        state.postings.append(
+        # In slow mode DATEV has taken it but does not list it yet (#228).
+        (state.not_shown_yet if state.slow else state.postings).append(
             {
                 "account_number": account,
                 "date": record["date"],
@@ -311,6 +325,16 @@ def create_fake_datev(
     def set_fiscal_years(body: _FiscalYears) -> _FiscalYears:
         """Only these fiscal years are set up; the others answer 404 (#37)."""
         state.fiscal_years = set(body.open)
+        return body
+
+    @app.put("/_fake/slow")
+    def set_slow(body: _Slow) -> _Slow:
+        """Slow mode (#228). Turning it off is the batch being done: what it took is listed."""
+        with lock:
+            state.slow = body.slow
+            if not body.slow:
+                state.postings.extend(state.not_shown_yet)
+                state.not_shown_yet.clear()
         return body
 
     @app.put("/_fake/outage")

@@ -106,7 +106,12 @@ EVENT_TEXT: dict[str, str] = {
     "booked_in_datev": "DATEV confirmed the booking",
     "datev_booking_refused": "DATEV refused the booking",
     "datev_booking_not_sent": "The booking did not reach DATEV, ARGUS sends it again",
-    "datev_booking_unclear": "DATEV holds the invoice number with another amount",
+    "datev_booking_unclear": (
+        "DATEV holds the invoice number with another amount, or does not show it a working day"
+        " after the answer got lost"
+    ),
+    # The answer got lost and DATEV does not show the booking yet; ARGUS looks again (#228).
+    "datev_booking_not_found": "ARGUS looked in DATEV and did not find the booking yet",
     # The voucher link of a booking opened (#42, NF-01).
     "voucher_opened": "A person opened the voucher",
 }
@@ -361,7 +366,25 @@ def _booking_text(event_type: str, details: dict[str, Any], what: str) -> str | 
         )
     if event_type == "datev_booking_refused" and details.get("refusal") in REFUSAL_TEXT:
         return f"DATEV refused the booking: {REFUSAL_TEXT[details['refusal']].format(what=what)}"
+    if event_type == "datev_booking_not_found" and details.get("looked_from"):
+        # #228: the answer got lost, ARGUS looked and sends nothing again by itself.
+        days = _day_text(details["looked_from"])
+        if details.get("looked_to") and details["looked_to"] != details["looked_from"]:
+            days = f"from {days} to {_day_text(details['looked_to'])}"
+        else:
+            days = f"on {days}"
+        return (
+            f"ARGUS looked in DATEV for the booking of the {what} {days} and did not find it"
+            " yet. It sends nothing again by itself"
+        )
     return None
+
+
+def _day_text(value: Any) -> str:
+    try:
+        return date.fromisoformat(str(value)[:10]).strftime("%d.%m.%Y")
+    except ValueError:
+        return str(value)
 
 
 def describe(
