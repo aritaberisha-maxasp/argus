@@ -14,13 +14,17 @@ person can send it back for approval:
   its way to booking (resume status Approved) and has no other open exception.
 - **Back to Received.** With that ending, and only with it, the case leaves the exception
   queue for Received instead of Approved (``exception_exit`` and ``case_sent_back_guard``).
-  From there everything starts again as for a new invoice: the account proposal job (#37), the
-  approval request to the vendor's approver (#191) with a new first request, the approval page
-  where the approver sets or confirms the G/L account and tax key (#38), the second approval
-  above EUR 5,000 (#39) and reminders (#40). Every rule there reads the newest request, so
-  nothing of the old approval counts. The account proposal is open again because the case is no
-  longer past approval (0025, 0023). Picking the ending without that move is refused, and so is
-  going back to Approved after it.
+  Not straight to Awaiting approval: 0020 writes an approval request only on the move from
+  Received, so the normal passes do the work and no second path writes requests. From Received
+  the approval steps run again: the approver check, the account proposal job (#37, only when
+  the case has no proposal for its vendor account), a new first approval request to the
+  vendor's approver (#191), the approval page where the approver sets or confirms the G/L
+  account and tax key (#38), the second approval above EUR 5,000 (#39) and reminders (#40).
+  Every rule there reads the newest request, so nothing of the old approval counts. The account
+  proposal is open again because the case is no longer past approval (0025, 0023). The checks
+  made when the invoice was read (duplicates, §14 UStG, sender, IBAN) do not run again: the
+  document did not change. Picking the ending without that move is refused, and so is going
+  back to Approved after it.
 
 The audit event ``exception_resolved`` records who sent it back and when, with a SHA 256 of the
 comment (0016); the comment stays on the exception and the case trail shows it.

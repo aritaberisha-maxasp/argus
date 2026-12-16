@@ -373,6 +373,45 @@ def test_sending_back_needs_a_person_no_other_open_exception_and_the_move_to_rec
         )
 
 
+@pytest.mark.parametrize(
+    ("status", "resume"), [("approved", None), ("exception", "awaiting_approval")]
+)
+def test_a_case_not_waiting_on_its_way_to_booking_is_not_sent_back(
+    app: Engine,
+    owner: Engine,
+    datev: DatevConnectGateway,
+    vendor: str,
+    store: Any,
+    status: str,
+    resume: str | None,
+) -> None:
+    """Code review of PR 246: the database refuses it for a case that is not in the exception
+    queue on its way to booking. No code path leaves a case like that, so the test makes it as
+    the owner, around the triggers."""
+    case_id, found = stopped_on_account(app, owner, datev, vendor, store)
+    with owner.begin() as db:
+        db.execute(text("set local session_replication_role = replica"))
+        db.execute(
+            text(
+                "update invoice_case set status = :status, resume_status = :resume where id = :id"
+            ),
+            {"status": status, "resume": resume, "id": case_id},
+        )
+
+    with (
+        # A case out of the exception queue is refused by 0002 already (exception_guard).
+        pytest.raises(CaseRuleBroken, match=r"not waiting in the exception queue|must be in"),
+        unit_of_work(app, BENJAMIN) as db,
+    ):
+        resolve_exception(
+            db,
+            found.id,
+            Outcome.SENT_BACK_FOR_APPROVAL,
+            resolution=COMMENT,
+            case_to=CaseStatus.RECEIVED,
+        )
+
+
 def test_the_page_offers_it_only_for_the_two_problems() -> None:
     problem: str | None
     for problem in ("no_account_proposal", "account_not_approved"):
