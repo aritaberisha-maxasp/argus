@@ -45,7 +45,9 @@ What each exception can end as here:
   database does not let it close. To keep it from being paid, hold it once it is back in the
   pool.
 - **Customer question**: answered, the case carries on.
-- **Booking error**: fixed in DATEV, the case carries on.
+- **Booking error**: fixed in DATEV, the case carries on. When the booking job found no G/L
+  account proposal, or not the one the approver saw, also send back for approval: the case goes
+  back to Received and through approval again (#229). Only with no other open exception.
 - **Booking not found in DATEV** a working day after a lost answer (#228): fixed in DATEV (the
   booking is there, ARGUS looks again and takes it as booked) or not in DATEV, send it (ARGUS
   sends it once more). Both carry on.
@@ -159,6 +161,19 @@ NOT_IN_DATEV_SEND_IT = Choice(
     "Not in DATEV, send it",
     "You checked DATEV and the invoice is not booked there. ARGUS sends it to DATEV once more.",
 )
+
+# The booking job found no G/L account proposal, or not the one the approver saw (#41). The
+# invoice goes back to Received and is sent for approval again, as a new one (#229).
+SEND_BACK_FOR_APPROVAL = Choice(
+    Outcome.SENT_BACK_FOR_APPROVAL,
+    "Send back for approval",
+    "The invoice goes back to the approval step. The approver of the vendor gets a new request,"
+    " sets or confirms the G/L account and tax key, and every approval rule applies again."
+    " ARGUS books it once it is approved.",
+    case_to=CaseStatus.RECEIVED,
+)
+# The problems of a booking error that may be sent back (migration 0036 holds the same list).
+SEND_BACK_PROBLEMS = frozenset({"no_account_proposal", "account_not_approved"})
 
 NO_TAX_KEY_IS_RIGHT = Choice(
     Outcome.ACCEPTED_WITH_COMMENT,
@@ -301,9 +316,19 @@ def choices_for(
     kind: CaseKind,
     resume_status: CaseStatus | None,
     others_open: int,
+    problem: str | None = None,
 ) -> tuple[Choice, ...]:
-    """The endings the page offers for this exception, safest first."""
+    """The endings the page offers for this exception, safest first. ``problem`` is the
+    problem a booking error names in its facts: a missing or changed G/L account can be sent
+    back for approval (#229)."""
     carry_on = _CARRY_ON.get(reason, (CARRY_ON,))
+    if (
+        reason is ExceptionReason.BOOKING_ERROR
+        and problem in SEND_BACK_PROBLEMS
+        and resume_status is CaseStatus.APPROVED
+        and others_open == 0
+    ):
+        carry_on = (SEND_BACK_FOR_APPROVAL, *carry_on)
     may_close = (
         reason not in _NEVER_CLOSE
         and kind in REJECTABLE_KINDS
@@ -345,6 +370,7 @@ def _note(
 
 _LOAD = """
     select e.id, e.reason, e.detail, e.resolved_at, e.case_id, c.kind, c.resume_status,
+           e.facts ->> 'problem' as problem,
            (select count(*) from exception_item o
             where o.case_id = e.case_id and o.resolved_at is null
               and o.id <> e.id) as others_open
@@ -365,7 +391,8 @@ def _describe(row: dict[str, object]) -> OpenCaseException:
     kind = CaseKind(str(row["kind"]))
     resume = CaseStatus(str(row["resume_status"])) if row["resume_status"] else None
     others = int(str(row["others_open"]))
-    choices = choices_for(reason, kind, resume, others)
+    problem = str(row["problem"]) if row.get("problem") is not None else None
+    choices = choices_for(reason, kind, resume, others, problem)
     return OpenCaseException(
         exception_id=int(str(row["id"])),
         case_id=int(str(row["case_id"])),
@@ -376,7 +403,9 @@ def _describe(row: dict[str, object]) -> OpenCaseException:
         resume_status=resume,
         others_open=others,
         choices=choices,
-        note=_note(reason, choices, any(c.closes for c in choices_for(reason, kind, resume, 0))),
+        note=_note(
+            reason, choices, any(c.closes for c in choices_for(reason, kind, resume, 0, problem))
+        ),
     )
 
 

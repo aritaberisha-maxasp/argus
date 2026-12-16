@@ -149,6 +149,11 @@ REJECT_ONLY_CREDIT_NOTE = (
     "Reject the credit note only if it must never count: that closes it for good, unbooked and "
     "never offset against a payment."
 )
+# A missing or changed G/L account goes back to the approver (#229).
+SEND_BACK = (
+    "Pick “Send back for approval” and say why: the approver of the vendor gets it again, sets "
+    "or confirms the G/L account and tax key, and ARGUS books it once it is approved again. "
+)
 # The DATEV booking text holds at most 60 characters.
 DESCRIPTION_MAX = 60
 # How long ARGUS looks for a booking after a lost answer before a person checks DATEV (#228;
@@ -350,8 +355,7 @@ def prepare(
     if proposal is None:
         return _booking_error(
             f"ARGUS cannot book this {what}: it has no G/L account and tax key proposal for its "
-            "vendor account. Nothing was sent to DATEV. ARGUS cannot yet send it back for "
-            "approval from here, so ask Arita. " + reject_only,
+            "vendor account. Nothing was sent to DATEV. " + SEND_BACK + reject_only,
             "no_account_proposal",
         )
     decision = connection.execute(
@@ -364,8 +368,7 @@ def prepare(
     if decision is None or decision.proposal_id != proposal.id:
         return _booking_error(
             f"ARGUS cannot book this {what}: its G/L account and tax key are not the ones the "
-            "approver saw. Nothing was sent to DATEV. ARGUS cannot yet send it back for approval "
-            "from here, so ask Arita. " + reject_only,
+            "approver saw. Nothing was sent to DATEV. " + SEND_BACK + reject_only,
             "account_not_approved",
             proposal_id=proposal.id,
         )
