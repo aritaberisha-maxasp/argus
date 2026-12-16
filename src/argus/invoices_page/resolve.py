@@ -46,6 +46,9 @@ What each exception can end as here:
   pool.
 - **Customer question**: answered, the case carries on.
 - **Booking error**: fixed in DATEV, the case carries on.
+- **Booking not found in DATEV** a working day after a lost answer (#228): fixed in DATEV (the
+  booking is there, ARGUS looks again and takes it as booked) or not in DATEV, send it (ARGUS
+  sends it once more). Both carry on.
 - **Blank tax key to confirm**: no tax key is right, the case carries on and is booked without
   one (#41). The G/L account and tax key cannot change after approval, so a wrong one means
   rejecting the invoice.
@@ -143,6 +146,20 @@ BACK_TO_POOL_AFTER_FAILED = Choice(
     case_to=CaseStatus.BOOKED,
 )
 
+# DATEV's answer got lost and a working day later DATEV still does not show the booking (#228).
+# ARGUS never sends it again by itself: a person checks DATEV first.
+FOUND_IN_DATEV = Choice(
+    Outcome.FIXED_IN_DATEV,
+    "Fixed in DATEV, carry on",
+    "You found the booking in DATEV and corrected nothing. ARGUS looks again and takes it as"
+    " booked. It does not send it again.",
+)
+NOT_IN_DATEV_SEND_IT = Choice(
+    Outcome.RETRIED,
+    "Not in DATEV, send it",
+    "You checked DATEV and the invoice is not booked there. ARGUS sends it to DATEV once more.",
+)
+
 NO_TAX_KEY_IS_RIGHT = Choice(
     Outcome.ACCEPTED_WITH_COMMENT,
     "No tax key is right, carry on",
@@ -178,6 +195,8 @@ _CARRY_ON: dict[ExceptionReason, tuple[Choice, ...]] = {
     ExceptionReason.TRANSFER_TO_REMOVE: (REMOVED_IN_WISE,),
     ExceptionReason.CUSTOMER_QUERY: (ANSWERED,),
     ExceptionReason.BOOKING_ERROR: (FIXED_IN_DATEV,),
+    # A person checks DATEV after a lost answer (#228).
+    ExceptionReason.BOOKING_NOT_FOUND: (FOUND_IN_DATEV, NOT_IN_DATEV_SEND_IT),
     # A person confirms the blank tax key, or rejects the invoice (#41).
     ExceptionReason.TAX_KEY_UNCONFIRMED: (NO_TAX_KEY_IS_RIGHT,),
     # ARGUS ends it itself once it reads the Wise rate; carrying on would not bring it (#211).

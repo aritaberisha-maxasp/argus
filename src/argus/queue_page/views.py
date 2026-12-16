@@ -68,6 +68,9 @@ REASON_TEXT: dict[ExceptionReason, str] = {
         "The payment run summary did not reach Benjamin on its hand over day"
     ),
     ExceptionReason.PAYMENT_HANDOVER_FAILED: "The payment run did not go to Wise as planned",
+    ExceptionReason.BOOKING_NOT_FOUND: (
+        "The answer from DATEV got lost and DATEV does not show the booking"
+    ),
 }
 
 

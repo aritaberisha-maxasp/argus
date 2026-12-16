@@ -6,11 +6,12 @@ account in the fake DATEV and in the approver table, and limits the pass to its 
 because the database is shared with the other tests. Names, numbers and amounts are made up.
 """
 
+import functools
 import itertools
 import json
 import uuid
 from collections.abc import Iterator
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -20,7 +21,7 @@ from sqlalchemy import Connection, Engine, text
 
 from argus.approvers.table import ChangedBy, save_approver, set_absent, set_vendor_approver
 from argus.booking import book_approved, voucher_link
-from argus.booking.datev import BOOKING_ACTOR, VOUCHER_PREFIX
+from argus.booking.datev import BOOKING_ACTOR, REJECT_ONLY_CREDIT_NOTE, VOUCHER_PREFIX
 from argus.cases.model import (
     Actor,
     CaseKind,
@@ -56,11 +57,17 @@ from argus.documents.records import link_document_to_case
 from argus.documents.store import MemoryDocumentStore
 from argus.intake.accounts import Chart, EnteredAccount, EnteredBy, store_entered
 from argus.intake.mode import IntakeMode
-from argus.invoices_page.resolve import NO_TAX_KEY_IS_RIGHT, choices_for
+from argus.invoices_page.resolve import (
+    FOUND_IN_DATEV,
+    NO_TAX_KEY_IS_RIGHT,
+    NOT_IN_DATEV_SEND_IT,
+    REJECT,
+    choices_for,
+)
 from argus.invoices_page.trail import case_trail
 from argus.payments.run import BuiltRun, build_due_run
 from argus.payments.run_calendar import PaymentRunDate, runs_in_month
-from argus.working_days import BERLIN, add_working_days
+from argus.working_days import BERLIN, add_working_days, working_days_later
 from tests.integration.approval_helpers import decide, send_for_approval
 from tests.integration.conftest import set_mode
 from tests.integration.test_queue_page import received_email
@@ -680,21 +687,69 @@ def test_a_lost_answer_is_looked_up_and_the_booking_is_not_sent_again(
     assert (attempt.outcome, attempt.found_by_lookup) == ("booked", True)
 
 
-@pytest.mark.req("IN-10")
-def test_a_lost_answer_for_a_booking_datev_does_not_hold_sends_it_once_more(
+@pytest.mark.req("IN-10", "BK-06", "NF-01")
+def test_a_lost_answer_for_a_booking_datev_does_not_hold_is_sent_again_only_after_a_person_checked(
     app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
 ) -> None:
+    """#228: not found after a lost answer is no proof it was not booked. ARGUS waits a working
+    day, then a person checks DATEV and picks "Not in DATEV, send it"."""
     case_id = approved_case(app, vendor, store)
+    losing = LosesTheAnswer(datev, booked=False)
 
-    first = book_approved(
-        app, LosesTheAnswer(datev, booked=False), cases=[case_id], live=always_live
-    )
+    first = book_approved(app, losing, cases=[case_id], live=always_live)
     second = book_approved(app, datev, cases=[case_id], live=always_live)
 
-    assert (first.not_sent, first.booked) == (1, 0)
-    assert second.booked == 1
+    assert (first.waiting_for_datev, first.not_sent, first.booked) == (1, 0, 0)
+    assert (second.waiting_for_datev, second.booked) == (1, 0)
+    assert losing.sent == 1
+    assert bookings(fake) == []
+    [attempt] = attempts(app, case_id)
+    assert attempt.outcome is None  # still open, so nothing else can send it
+    assert case_of(app, case_id).status is CaseStatus.APPROVED
+
+    late = book_approved(
+        app, datev, cases=[case_id], live=always_live, now=lambda: after_a_working_day(app, case_id)
+    )
+
+    assert (late.not_found, late.booked) == (1, 0)
+    assert bookings(fake) == []
+    assert [a.outcome for a in attempts(app, case_id)] == ["unclear"]
+    found = open_exception_of(app, case_id)
+    assert found.reason is ExceptionReason.BOOKING_NOT_FOUND
+    assert f"Check in DATEV whether invoice number {number_of(app, case_id)} is booked" in (
+        found.detail
+    )
+    assert f"on vendor account {vendor}" in found.detail
+    assert facts_of(app, found.id) == {
+        "problem": "not_found_after_lost_answer",
+        "booking_id": attempt.id,
+    }
+    assert choices_for(found.reason, CaseKind.INCOMING_INVOICE, CaseStatus.APPROVED, 0) == (
+        FOUND_IN_DATEV,
+        NOT_IN_DATEV_SEND_IT,
+        REJECT,
+    )
+    # Waiting in the exception queue, nothing is sent.
+    assert book_approved(app, datev, cases=[case_id], live=always_live).booked == 0
+    assert bookings(fake) == []
+
+    with unit_of_work(app, BENJAMIN) as db:
+        resolve_exception(db, found.id, Outcome.RETRIED, resolution="Not in DATEV, checked")
+    again = book_approved(app, datev, cases=[case_id], live=always_live)
+    book_approved(app, datev, cases=[case_id], live=always_live)
+
+    assert again.booked == 1
     assert len(bookings(fake)) == 1
-    assert [a.outcome for a in attempts(app, case_id)] == ["not_sent", "booked"]
+    assert [a.outcome for a in attempts(app, case_id)] == ["unclear", "booked"]
+    assert case_of(app, case_id).status is CaseStatus.BOOKED
+    # Every lookup that found nothing, and who picked "send it".
+    not_found = [d for e, d in events(app, case_id) if e == "datev_booking_not_found"]
+    assert len(not_found) == 2  # the second sweep came within the hour and did not look
+    assert {d["booking_id"] for d in not_found} == {attempt.id}
+    assert not_found[0]["looked_from"] == not_found[0]["looked_to"] == "2026-11-02"
+    assert resolved_events(app, case_id) == [
+        ("booking_not_found", "retried", "Benjamin Test", "benjamin@max-asp-test.example")
+    ]
 
 
 @pytest.mark.req("IN-10")
@@ -760,6 +815,323 @@ def test_another_amount_under_the_same_number_goes_to_a_person(
     assert found.reason is ExceptionReason.BOOKING_ERROR
     assert "another amount" in found.detail
     assert attempts(app, case_id)[0].outcome == "unclear"
+
+
+# -------------------------------------------------- DATEV slow to show a booking (#228)
+
+
+def after_a_working_day(app: Engine, case_id: int, minutes: int = 1) -> datetime:
+    """A moment after the working day ARGUS waits since the case's newest attempt was sent;
+    ``minutes`` below zero is a moment before it ends."""
+    with app.connect() as connection:
+        sent_at: datetime = connection.execute(
+            text("select max(sent_at) from datev_booking where case_id = :id"), {"id": case_id}
+        ).scalar_one()
+    return working_days_later(sent_at, 1) + timedelta(minutes=minutes)
+
+
+def resolved_events(app: Engine, case_id: int) -> list[tuple[Any, ...]]:
+    with app.connect() as connection:
+        rows = connection.execute(
+            text(
+                "select details from audit_event where case_id = :id"
+                " and event_type = 'exception_resolved' order by chain_seq"
+            ),
+            {"id": case_id},
+        )
+        found: list[dict[str, Any]] = [r.details for r in rows]
+    return [(d["reason"], d["outcome"], d.get("name"), d.get("sign_in_address")) for d in found]
+
+
+def taken_by_datev(fake: TestClient) -> int:
+    """How many bookings DATEV took, shown in the postings or not yet."""
+    return len(fake.get("/_fake/bookings").json())
+
+
+@pytest.mark.req("IN-10")
+def test_slow_datev_shows_the_booking_within_the_day_and_it_is_booked_once(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    fake.put("/_fake/slow", json={"slow": True}).raise_for_status()
+    case_id = approved_case(app, vendor, store)
+    losing = LosesTheAnswer(datev, booked=True)
+
+    first = book_approved(app, losing, cases=[case_id], live=always_live)
+    late_in_the_day = book_approved(
+        app,
+        losing,
+        cases=[case_id],
+        live=always_live,
+        now=lambda: after_a_working_day(app, case_id, minutes=-1),
+    )
+
+    assert (first.waiting_for_datev, late_in_the_day.waiting_for_datev) == (1, 1)
+    assert losing.sent == 1
+    assert taken_by_datev(fake) == 1
+    assert attempts(app, case_id)[0].outcome is None
+
+    fake.put("/_fake/slow", json={"slow": False}).raise_for_status()  # the batch is done
+    # The next look, an hour later, still within the working day.
+    shown = book_approved(
+        app,
+        losing,
+        cases=[case_id],
+        live=always_live,
+        now=lambda: after_a_working_day(app, case_id, minutes=-1),
+    )
+
+    assert (shown.booked, shown.found_by_lookup) == (1, 1)
+    assert losing.sent == 1
+    assert taken_by_datev(fake) == 1
+    case = case_of(app, case_id)
+    assert case.status is CaseStatus.BOOKED
+    assert case.datev_booking_ref == f"found:20260101:{vendor}:{case.document_number}"
+    assert [e for e, _ in events(app, case_id)] == [
+        "datev_booking_sent",
+        "datev_booking_not_found",
+        "datev_booking_not_found",
+        "booked_in_datev",
+    ]
+    with app.connect() as connection:
+        found_trail = case_trail(connection, case_id)
+    assert found_trail is not None
+    trail = " ".join(step.what for step in found_trail.steps)
+    assert "ARGUS looked in DATEV for the booking of the invoice on 02.11.2026" in trail
+
+
+@pytest.mark.req("IN-10", "BK-06")
+def test_slow_datev_that_never_shows_it_goes_to_a_person_and_is_never_sent_twice(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    fake.put("/_fake/slow", json={"slow": True}).raise_for_status()
+    case_id = approved_case(app, vendor, store)
+    losing = LosesTheAnswer(datev, booked=True)
+    book_approved(app, losing, cases=[case_id], live=always_live)
+
+    late = book_approved(
+        app, datev, cases=[case_id], live=always_live, now=lambda: after_a_working_day(app, case_id)
+    )
+    later = book_approved(
+        app,
+        datev,
+        cases=[case_id],
+        live=always_live,
+        now=lambda: after_a_working_day(app, case_id, minutes=3 * 24 * 60),
+    )
+
+    assert (late.not_found, late.booked) == (1, 0)
+    assert later.booked == 0
+    assert taken_by_datev(fake) == 1
+    first = open_exception_of(app, case_id)
+    assert first.reason is ExceptionReason.BOOKING_NOT_FOUND
+
+    # Benjamin finds it in DATEV, but DATEV still does not list it to ARGUS: nothing is sent,
+    # the case goes back to him.
+    with unit_of_work(app, BENJAMIN) as db:
+        resolve_exception(db, first.id, Outcome.FIXED_IN_DATEV, resolution="It is in DATEV")
+    still = book_approved(app, datev, cases=[case_id], live=always_live)
+
+    assert (still.not_found, still.booked) == (1, 0)
+    assert taken_by_datev(fake) == 1
+    second = open_exception_of(app, case_id)
+    assert second.reason is ExceptionReason.BOOKING_NOT_FOUND
+    assert "“Fixed in DATEV, carry on” was picked" in second.detail
+    assert facts_of(app, second.id)["problem"] == "not_found_after_fixed_in_datev"
+
+    # The batch is done; "fixed in DATEV" again, and ARGUS takes it as booked.
+    fake.put("/_fake/slow", json={"slow": False}).raise_for_status()
+    with unit_of_work(app, BENJAMIN) as db:
+        resolve_exception(db, second.id, Outcome.FIXED_IN_DATEV, resolution="Shows now")
+    done = book_approved(app, datev, cases=[case_id], live=always_live)
+
+    assert (done.booked, done.found_before_sending) == (1, 1)
+    assert taken_by_datev(fake) == 1
+    assert case_of(app, case_id).status is CaseStatus.BOOKED
+    assert [(a.outcome, a.found_before_sending) for a in attempts(app, case_id)] == [
+        ("unclear", False),
+        ("booked", True),
+    ]
+    assert [r[:3] for r in resolved_events(app, case_id)] == [
+        ("booking_not_found", "fixed_in_datev", "Benjamin Test"),
+        ("booking_not_found", "fixed_in_datev", "Benjamin Test"),
+    ]
+
+
+@pytest.mark.req("IN-10")
+def test_while_an_attempt_waits_or_a_person_checks_no_other_path_sends_the_case(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    """The one open attempt per case rule of 0025 holds while ARGUS looks, and after a person's
+    "fixed in DATEV" the database refuses a new attempt (#228)."""
+    case_id = approved_case(app, vendor, store)
+    with unit_of_work(app, BOOKING_ACTOR) as db:
+        _open_attempt(db, case_id)  # left open by a run that stopped
+    [first] = attempts(app, case_id)
+
+    waiting = book_approved(app, datev, cases=[case_id], live=always_live)
+
+    assert waiting.waiting_for_datev == 1
+    with pytest.raises(DuplicateRefused), unit_of_work(app, BOOKING_ACTOR) as db:
+        _copy_attempt(db, first)
+
+    book_approved(
+        app, datev, cases=[case_id], live=always_live, now=lambda: after_a_working_day(app, case_id)
+    )
+    found = open_exception_of(app, case_id)
+    with unit_of_work(app, BENJAMIN) as db:
+        resolve_exception(db, found.id, Outcome.FIXED_IN_DATEV, resolution="It is in DATEV")
+    assert case_of(app, case_id).status is CaseStatus.APPROVED
+
+    with (
+        pytest.raises(CaseRuleBroken, match="Not in DATEV, send it"),
+        unit_of_work(app, BOOKING_ACTOR) as db,
+    ):
+        _open_attempt(db, case_id)
+    assert bookings(fake) == []
+
+
+@pytest.mark.req("NF-01")
+def test_sweeps_every_five_minutes_look_in_datev_once_an_hour(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    """Code review of PR 244: one line per sweep would put 288 lines a day in the case trail.
+    ARGUS looks at most once per hour of waiting, and the last look after the working day is
+    never held back."""
+    case_id = approved_case(app, vendor, store)
+    with unit_of_work(app, BOOKING_ACTOR) as db:
+        _open_attempt(db, case_id)  # left open by a run that stopped
+    with app.connect() as connection:
+        sent_at: datetime = connection.execute(
+            text("select sent_at from datev_booking where case_id = :id"), {"id": case_id}
+        ).scalar_one()
+    asked = []
+
+    class Counting(LosesTheAnswer):
+        def list_postings(self, account: int, start: date, end: date) -> list[Posting]:
+            asked.append(start)
+            return super().list_postings(account, start, end)
+
+    counting = Counting(datev, booked=False)
+    for sweep in range(24 * 12):  # every 5 minutes for 24 hours
+        moment = functools.partial(lambda m: m, sent_at + timedelta(minutes=5 * sweep))
+        done = book_approved(app, counting, cases=[case_id], live=always_live, now=moment)
+        assert done.waiting_for_datev == 1, sweep
+
+    assert len(asked) == 24
+    not_found = [e for e, _ in events(app, case_id) if e == "datev_booking_not_found"]
+    assert len(not_found) == 24
+    assert attempts(app, case_id)[0].outcome is None
+
+    # Right after the working day ends, the last look is not held back by the hour.
+    book_approved(
+        app,
+        counting,
+        cases=[case_id],
+        live=always_live,
+        now=lambda: after_a_working_day(app, case_id, minutes=0),
+    )
+    assert open_exception_of(app, case_id).reason is ExceptionReason.BOOKING_NOT_FOUND
+    assert counting.sent == 0
+
+
+def test_not_found_needs_a_lookup_that_found_nothing(app: Engine, vendor: str, store: Any) -> None:
+    """Code review of PR 244: an attempt that ended as unclear without any lookup (DATEV held
+    another amount) is no "not found"."""
+    case_id = approved_case(app, vendor, store)
+    with unit_of_work(app, BOOKING_ACTOR) as db:
+        _open_attempt(db, case_id)
+    [attempt] = attempts(app, case_id)
+    with unit_of_work(app, BOOKING_ACTOR) as db:
+        db.execute(
+            text("update datev_booking set outcome = 'unclear' where id = :id"),
+            {"id": attempt.id},
+        )
+    with (
+        pytest.raises(CaseRuleBroken, match="after a lookup that found nothing"),
+        unit_of_work(app, BOOKING_ACTOR) as db,
+    ):
+        open_exception(
+            db,
+            ExceptionReason.BOOKING_NOT_FOUND,
+            "made up",
+            case_id=case_id,
+            facts={"booking_id": attempt.id},
+        )
+
+
+def test_only_the_booking_job_records_a_lookup_and_says_not_found(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    case_id = approved_case(app, vendor, store)
+    with unit_of_work(app, BOOKING_ACTOR) as db:
+        _open_attempt(db, case_id)
+    [attempt] = attempts(app, case_id)
+    lookup = text(
+        "insert into datev_booking_lookup (booking_id, looked_from, looked_to)"
+        " values (:id, date '2026-11-02', date '2026-11-02')"
+    )
+    for actor in (INTAKE, BENJAMIN):
+        with (
+            pytest.raises(CaseRuleBroken, match="only the booking job"),
+            unit_of_work(app, actor) as db,
+        ):
+            db.execute(lookup, {"id": attempt.id})
+    with (
+        pytest.raises(CaseRuleBroken, match="written by the database"),
+        unit_of_work(app, BOOKING_ACTOR) as db,
+    ):
+        record_event(db, "datev_booking_not_found")
+    # Not found while the attempt is still open: no exception yet.
+    with (
+        pytest.raises(CaseRuleBroken, match="newest attempt, ended as unclear"),
+        unit_of_work(app, BOOKING_ACTOR) as db,
+    ):
+        open_exception(
+            db,
+            ExceptionReason.BOOKING_NOT_FOUND,
+            "made up",
+            case_id=case_id,
+            facts={"booking_id": attempt.id},
+        )
+    with unit_of_work(app, BOOKING_ACTOR) as db:
+        db.execute(lookup, {"id": attempt.id})
+    with pytest.raises((NotAllowed, CaseRuleBroken)), unit_of_work(app, BOOKING_ACTOR) as db:
+        db.execute(
+            text("delete from datev_booking_lookup where booking_id = :id"), attempt._mapping
+        )
+
+    book_approved(
+        app, datev, cases=[case_id], live=always_live, now=lambda: after_a_working_day(app, case_id)
+    )
+    found = open_exception_of(app, case_id)
+    # A lookup for an attempt that has ended is refused.
+    with (
+        pytest.raises(CaseRuleBroken, match="has ended"),
+        unit_of_work(app, BOOKING_ACTOR) as db,
+    ):
+        db.execute(lookup, {"id": attempt.id})
+    # Only a person, with a reason, lets it carry on; and only as found or send it.
+    with (
+        pytest.raises(CaseRuleBroken, match="only a person"),
+        unit_of_work(app, BOOKING_ACTOR) as db,
+    ):
+        resolve_exception(db, found.id, Outcome.RETRIED, resolution="ARGUS itself")
+    with (
+        pytest.raises(CaseRuleBroken, match="ends only as fixed_in_datev, retried or rejected"),
+        unit_of_work(app, BENJAMIN) as db,
+    ):
+        resolve_exception(db, found.id, Outcome.ACCEPTED_WITH_COMMENT, resolution="Carry on")
+    with (
+        pytest.raises(CaseRuleBroken, match="only the booking job"),
+        unit_of_work(app, BENJAMIN) as db,
+    ):
+        open_exception(
+            db,
+            ExceptionReason.BOOKING_NOT_FOUND,
+            "made up",
+            case_id=case_id,
+            facts={"booking_id": attempt.id},
+        )
 
 
 # ------------------------------------------------------- look in DATEV before sending
@@ -1396,7 +1768,7 @@ def test_a_lost_answer_for_a_credit_note_is_looked_up_and_not_sent_again(
 
 
 @pytest.mark.req("BK-05", "IN-10")
-def test_a_lost_answer_for_a_credit_note_datev_does_not_hold_sends_it_once_more(
+def test_a_lost_answer_for_a_credit_note_datev_does_not_hold_is_sent_once_after_a_check(
     app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
 ) -> None:
     case_id = credit_note(app, vendor, store)
@@ -1404,12 +1776,21 @@ def test_a_lost_answer_for_a_credit_note_datev_does_not_hold_sends_it_once_more(
     first = book_approved(
         app, LosesTheAnswer(datev, booked=False), cases=[case_id], live=always_live
     )
-    second = book_approved(app, datev, cases=[case_id], live=always_live)
+    late = book_approved(
+        app, datev, cases=[case_id], live=always_live, now=lambda: after_a_working_day(app, case_id)
+    )
 
-    assert (first.not_sent, first.booked) == (1, 0)
-    assert second.booked == 1
-    assert len(bookings(fake)) == 1
-    assert [a.outcome for a in attempts(app, case_id)] == ["not_sent", "booked"]
+    assert (first.waiting_for_datev, late.not_found) == (1, 1)
+    found = open_exception_of(app, case_id)
+    assert found.reason is ExceptionReason.BOOKING_NOT_FOUND
+    assert "Check in DATEV whether credit note number" in found.detail
+    assert REJECT_ONLY_CREDIT_NOTE in found.detail
+    with unit_of_work(app, BENJAMIN) as db:
+        resolve_exception(db, found.id, Outcome.RETRIED, resolution="Not in DATEV, checked")
+    assert book_approved(app, datev, cases=[case_id], live=always_live).booked == 1
+    [record] = bookings(fake)
+    assert record["debit_credit_identifier"] == "S"
+    assert [a.outcome for a in attempts(app, case_id)] == ["unclear", "booked"]
 
 
 @pytest.mark.req("BK-05", "IN-10", "EX-01")

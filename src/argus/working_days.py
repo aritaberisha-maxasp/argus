@@ -104,3 +104,14 @@ def working_days_between(start: date | datetime, end: date | datetime) -> int:
             count += 1
         d += timedelta(days=1)
     return count
+
+
+def working_days_later(moment: datetime, days: int) -> datetime:
+    """The same time of day in Berlin, ``days`` working days after ``moment`` (see
+    :func:`add_working_days`). Sent on a Friday at 10:00, one working day later is Monday at
+    10:00. Used for how long ARGUS waits for DATEV to show a booking after a lost answer
+    (#228)."""
+    if moment.tzinfo is None or moment.utcoffset() is None:
+        raise ValueError("a datetime needs a timezone, ARGUS does not guess one")
+    local = moment.astimezone(BERLIN)
+    return datetime.combine(add_working_days(moment, days), local.time(), tzinfo=BERLIN)
