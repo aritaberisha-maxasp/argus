@@ -16,6 +16,11 @@ columns of ``audit_event`` (:data:`EVENT_COLUMNS`) and nothing else. So a copy h
 the audit log already holds: no free text and no full IBANs (NF-03), because the log has none.
 When the night had no new events, ``last_seq`` is ``first_seq - 1`` and the copy is just the
 first line, which still records that the job ran and where the chain ended.
+
+Numbers in ``details`` are kept exactly as the database holds them, for example a rate of
+``1.0850`` stays ``1.0850`` and does not become the float ``1.085``. The hash covers the
+database's own text of ``details``, so only an exact copy can be brought back into the chain
+after a restore (#116). Read the events with :data:`EVENT_SELECT` for that.
 """
 
 import json
@@ -23,6 +28,7 @@ import re
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from typing import Any, Protocol
 
 from azure.core.exceptions import HttpResponseError, ResourceExistsError
@@ -59,6 +65,12 @@ EVENT_COLUMNS = (
     "hash",
 )
 
+# The columns to read for a copy. ``details`` comes as the database's own JSON text, because
+# the driver would read its numbers as floats and lose digits (#116).
+EVENT_SELECT = ", ".join(
+    "details::text as details" if column == "details" else column for column in EVENT_COLUMNS
+)
+
 _NAME = re.compile(r"^audit-log/(\d{4}-\d{2}-\d{2})\.jsonl$")
 
 
@@ -92,13 +104,43 @@ def night_of(name: str) -> date | None:
     return date.fromisoformat(found.group(1)) if found else None
 
 
+def loads_exact(text: str) -> Any:
+    """JSON with every number that has a fraction read as a :class:`~decimal.Decimal`, so it
+    keeps all its digits."""
+    return json.loads(text, parse_float=Decimal)
+
+
+def dumps_exact(value: Any) -> str:
+    """JSON text like ``json.dumps(value, sort_keys=True, ensure_ascii=False)``, but a
+    :class:`~decimal.Decimal` is written with exactly its digits, never as a float."""
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError("JSON has no number for NaN or infinity")
+        return format(value, "f")
+    if isinstance(value, dict):
+        items = sorted(value.items())
+        return (
+            "{"
+            + ", ".join(
+                f"{json.dumps(str(k), ensure_ascii=False)}: {dumps_exact(v)}" for k, v in items
+            )
+            + "}"
+        )
+    if isinstance(value, list | tuple):
+        return "[" + ", ".join(dumps_exact(v) for v in value) + "]"
+    return json.dumps(value, ensure_ascii=False)
+
+
 def event_record(row: Any) -> dict[str, Any]:
     """One ``audit_event`` row as it goes into a copy. The same function prepares the database
-    row when the check compares it, so both sides look alike when nothing changed."""
+    row when the check compares it, so both sides look alike when nothing changed. Read the row
+    with :data:`EVENT_SELECT`, so ``details`` comes as text and keeps its numbers exactly."""
     record: dict[str, Any] = {}
     for column in EVENT_COLUMNS:
         value = row[column]
-        if isinstance(value, bytes | memoryview):
+        if column == "details" and isinstance(value, str):
+            value = loads_exact(value)
+        elif isinstance(value, bytes | memoryview):
             value = bytes(value).hex()
         elif isinstance(value, datetime):
             value = value.astimezone(UTC).isoformat()
@@ -117,7 +159,7 @@ def encode(header: CopyHeader, events: list[dict[str, Any]]) -> bytes:
         "prev_hash": header.prev_hash,
     }
     lines = [json.dumps(first, sort_keys=True)]
-    lines += [json.dumps(event, sort_keys=True, ensure_ascii=False) for event in events]
+    lines += [dumps_exact(event) for event in events]
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
@@ -136,7 +178,7 @@ def decode(name: str, data: bytes) -> AuditCopy:
             event_count=int(first["event_count"]),
             prev_hash=str(first["prev_hash"]),
         )
-        events = [json.loads(line) for line in lines[1:] if line]
+        events = [loads_exact(line) for line in lines[1:] if line]
     except CopyUnreadable:
         raise
     except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:

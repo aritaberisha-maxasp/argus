@@ -196,16 +196,27 @@ Pointing ARGUS at another server is not automated. The templates name the server
 - **The server still exists but its data is damaged:** restore as in A to a new name, check it, and ask the team for a PR that moves ARGUS over. Do not delete the damaged server: it is evidence, and its own backups still run.
 - **The server is gone:** route A no longer works, because it restores from the server itself. Azure can bring back a deleted server only within a few days through its "restore a dropped server" route, which the delete lock is there to make unnecessary. So the normal path is B, under the old server name, then a check, then the deploy by hand (Actions, Deploy, Run workflow). The deploy maps the app identity again and runs any missing migrations.
 
-**Before ARGUS runs again on a restored database, deal with the events the restore lost.** Those are the events the check counts as "newer than the backup". They exist only in the nightly copies, and the backup lost the cases and emails they belong to.
+**Before ARGUS runs again on a restored database, bring back the events the restore lost.** Those are the events the check counts as "newer than the backup". They are still in the nightly copies, but the backup lost the cases and emails they belong to. Keep ARGUS stopped (scale the app to zero, no deploy) until all steps below are done.
 
-1. Write into the restore record: the backup used, the lost chain numbers (from the last chain number in the restore to the last one in the newest copy) and the copy files that hold them.
-2. Keep ARGUS stopped (scale the app to zero, no deploy) until Arita decides how the lost window is handled.
-3. Expect the nightly audit check (#83) to report that range as missing, and as changed once new events reuse those chain numbers. That is correct: it shows the gap in the trail.
-4. Re importing the lost events, or letting the chain continue after the highest copied number, and sweeping the emails and documents of the lost window again, is not built yet. It needs its own story (see the PR for #82).
+1. Get every nightly copy from the night of the backup on into the temporary folder, as in "Check the restore" (one `download-batch` per month if the window spans two months).
+2. If the restore is older than migration 0037, run the migrations on it first, with the URL of the restored database: `ARGUS_DATABASE_URL=... python tools/deploy.py migrate`.
+3. Find out when the old database stopped: the time of its last write, or the time it was lost or taken out of service. Give it with its zone.
+4. Run the command as the owner of the tables. After B that is you (`pg_restore --no-owner` made you the owner); after A it is the admin the deploy runs the migrations as (`ARGUS_DATABASE_ADMIN_NAME`). First with `--dry-run`, which checks and prints but writes nothing, then without it:
+
+   ```
+   ARGUS_DATABASE_URL="postgresql+psycopg://$PGHOST:5432/<database>?sslmode=require" \
+     python -m argus.audit restore-events --audit-copy "$work"/audit-log \
+       --stopped-at <yyyy-mm-ddThh:mm:ss+01:00> --by <your sign in name> --dry-run
+   ```
+
+   It writes nothing and exits with 1 when the copies do not continue the restored chain (it names the chain number), when the database has events that are not in the copies (ARGUS ran on the restored database before this step), or when you are not the owner (`argus_app` can never run it). Otherwise it writes the copied events back with their original chain number, time, content and hashes, and one event of its own, `audit_events_restored`, that names the copy files, the chain numbers and you. All in one transaction: either everything or nothing.
+5. Run `tools/restore_check.py --audit-copy ...` again. It must now count 0 events "newer than the backup".
+6. Put the output of both commands into the restore record. The command prints only counts, chain numbers, times, hashes and file names. Its "lost window" line is the time whose cases, emails and documents the restore lost: that is what the sweep after a restore (#117) takes in again. Its "no copy at all" line is the part after the newest nightly copy, where even the audit history is gone; say so in the record.
+7. Only then start ARGUS again. The nightly audit check (#83) then finds nothing missing or changed for the brought back range.
 
 ## Restore record
 
-Write every restore here: the date, which backup, who, and the output of `tools/restore_check.py`.
+Write every restore here: the date, which backup, who, when the old database stopped, the output of `tools/restore_check.py` before and after, and, when the restore lost events, the output of `python -m argus.audit restore-events` (both the dry run and the real run).
 
 ### 6 Nov 2026: rehearsal without Azure (#82)
 
