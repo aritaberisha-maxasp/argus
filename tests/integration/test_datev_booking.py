@@ -6,6 +6,7 @@ account in the fake DATEV and in the approver table, and limits the pass to its 
 because the database is shared with the other tests. Names, numbers and amounts are made up.
 """
 
+import functools
 import itertools
 import json
 import uuid
@@ -743,7 +744,7 @@ def test_a_lost_answer_for_a_booking_datev_does_not_hold_is_sent_again_only_afte
     assert case_of(app, case_id).status is CaseStatus.BOOKED
     # Every lookup that found nothing, and who picked "send it".
     not_found = [d for e, d in events(app, case_id) if e == "datev_booking_not_found"]
-    assert len(not_found) == 3
+    assert len(not_found) == 2  # the second sweep came within the hour and did not look
     assert {d["booking_id"] for d in not_found} == {attempt.id}
     assert not_found[0]["looked_from"] == not_found[0]["looked_to"] == "2026-11-02"
     assert resolved_events(app, case_id) == [
@@ -870,7 +871,14 @@ def test_slow_datev_shows_the_booking_within_the_day_and_it_is_booked_once(
     assert attempts(app, case_id)[0].outcome is None
 
     fake.put("/_fake/slow", json={"slow": False}).raise_for_status()  # the batch is done
-    shown = book_approved(app, losing, cases=[case_id], live=always_live)
+    # The next look, an hour later, still within the working day.
+    shown = book_approved(
+        app,
+        losing,
+        cases=[case_id],
+        live=always_live,
+        now=lambda: after_a_working_day(app, case_id, minutes=-1),
+    )
 
     assert (shown.booked, shown.found_by_lookup) == (1, 1)
     assert losing.sent == 1
@@ -980,6 +988,75 @@ def test_while_an_attempt_waits_or_a_person_checks_no_other_path_sends_the_case(
     ):
         _open_attempt(db, case_id)
     assert bookings(fake) == []
+
+
+@pytest.mark.req("NF-01")
+def test_sweeps_every_five_minutes_look_in_datev_once_an_hour(
+    app: Engine, fake: TestClient, datev: DatevConnectGateway, vendor: str, store: Any
+) -> None:
+    """Code review of PR 244: one line per sweep would put 288 lines a day in the case trail.
+    ARGUS looks at most once per hour of waiting, and the last look after the working day is
+    never held back."""
+    case_id = approved_case(app, vendor, store)
+    with unit_of_work(app, BOOKING_ACTOR) as db:
+        _open_attempt(db, case_id)  # left open by a run that stopped
+    with app.connect() as connection:
+        sent_at: datetime = connection.execute(
+            text("select sent_at from datev_booking where case_id = :id"), {"id": case_id}
+        ).scalar_one()
+    asked = []
+
+    class Counting(LosesTheAnswer):
+        def list_postings(self, account: int, start: date, end: date) -> list[Posting]:
+            asked.append(start)
+            return super().list_postings(account, start, end)
+
+    counting = Counting(datev, booked=False)
+    for sweep in range(24 * 12):  # every 5 minutes for 24 hours
+        moment = functools.partial(lambda m: m, sent_at + timedelta(minutes=5 * sweep))
+        done = book_approved(app, counting, cases=[case_id], live=always_live, now=moment)
+        assert done.waiting_for_datev == 1, sweep
+
+    assert len(asked) == 24
+    not_found = [e for e, _ in events(app, case_id) if e == "datev_booking_not_found"]
+    assert len(not_found) == 24
+    assert attempts(app, case_id)[0].outcome is None
+
+    # Right after the working day ends, the last look is not held back by the hour.
+    book_approved(
+        app,
+        counting,
+        cases=[case_id],
+        live=always_live,
+        now=lambda: after_a_working_day(app, case_id, minutes=0),
+    )
+    assert open_exception_of(app, case_id).reason is ExceptionReason.BOOKING_NOT_FOUND
+    assert counting.sent == 0
+
+
+def test_not_found_needs_a_lookup_that_found_nothing(app: Engine, vendor: str, store: Any) -> None:
+    """Code review of PR 244: an attempt that ended as unclear without any lookup (DATEV held
+    another amount) is no "not found"."""
+    case_id = approved_case(app, vendor, store)
+    with unit_of_work(app, BOOKING_ACTOR) as db:
+        _open_attempt(db, case_id)
+    [attempt] = attempts(app, case_id)
+    with unit_of_work(app, BOOKING_ACTOR) as db:
+        db.execute(
+            text("update datev_booking set outcome = 'unclear' where id = :id"),
+            {"id": attempt.id},
+        )
+    with (
+        pytest.raises(CaseRuleBroken, match="after a lookup that found nothing"),
+        unit_of_work(app, BOOKING_ACTOR) as db,
+    ):
+        open_exception(
+            db,
+            ExceptionReason.BOOKING_NOT_FOUND,
+            "made up",
+            case_id=case_id,
+            facts={"booking_id": attempt.id},
+        )
 
 
 def test_only_the_booking_job_records_a_lookup_and_says_not_found(

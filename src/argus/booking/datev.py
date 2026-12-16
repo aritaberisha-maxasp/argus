@@ -93,7 +93,7 @@ Logs name case and attempt IDs only (NF-03).
 import logging
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -154,6 +154,9 @@ DESCRIPTION_MAX = 60
 # How long ARGUS looks for a booking after a lost answer before a person checks DATEV (#228;
 # Arita, 12 Dec 2026: a person checks before anything is sent again).
 LOOK_FOR_WORKING_DAYS = 1
+# How often ARGUS looks again while it waits: one lookup per hour of waiting at most, so the
+# case trail does not fill with one line per sweep (code review of PR 244).
+LOOK_EVERY = timedelta(hours=1)
 
 
 # ------------------------------------------------------------------------- the voucher
@@ -1033,19 +1036,29 @@ def _look_up(
 ) -> None:
     """An attempt was sent, but its answer got lost. Never send again before looking: read the
     vendor account's postings on the document date and look for the document number. Not found
-    yet: the attempt stays open and ARGUS looks again on the next sweep, for one working day
-    after it was sent; then a person checks DATEV (#228)."""
+    yet: the attempt stays open and ARGUS looks again, for one working day after it was sent;
+    then a person checks DATEV (#228).
+
+    While it waits ARGUS looks at most once per hour of waiting, counted from when the attempt
+    was sent, so a working day adds about 24 lines to the case trail, not one per sweep (code
+    review of PR 244). The last look, once the working day has passed, is never held back."""
     with engine.connect() as connection:
         sent = connection.execute(
             text(
                 "select b.case_id, b.vendor_account, b.gl_account, b.document_number,"
-                " b.document_date, b.gross_minor, b.sent_at, c.kind"
+                " b.document_date, b.gross_minor, b.sent_at, c.kind,"
+                " (select count(*) from datev_booking_lookup l where l.booking_id = b.id)"
+                " as lookups"
                 " from datev_booking b join invoice_case c on c.id = b.case_id"
                 " where b.id = :id and b.outcome is null"
             ),
             {"id": attempt},
         ).one_or_none()
     if sent is None:
+        return
+    until = working_days_later(sent.sent_at, LOOK_FOR_WORKING_DAYS)
+    if now < until and now < sent.sent_at + LOOK_EVERY * sent.lookups:
+        result.waiting_for_datev += 1  # looked within this hour already
         return
     try:
         postings = datev.list_postings(
@@ -1090,14 +1103,16 @@ def _look_up(
         log.warning("Case %s: DATEV holds its number with another amount", sent.case_id)
         result.unclear += 1
         return
-    _not_found(engine, attempt, sent, result, now)
+    _not_found(engine, attempt, sent, result, now, until)
 
 
-def _not_found(engine: Engine, attempt: int, sent: Any, result: BookingPass, now: datetime) -> None:
+def _not_found(
+    engine: Engine, attempt: int, sent: Any, result: BookingPass, now: datetime, until: datetime
+) -> None:
     """DATEV does not show the booking after a lost answer (#228). It may still come, so ARGUS
     records the lookup and keeps the attempt open, which keeps every other path from sending
-    the case. Once a working day has passed since it was sent, a person checks DATEV."""
-    until = working_days_later(sent.sent_at, LOOK_FOR_WORKING_DAYS)
+    the case. Once a working day has passed since it was sent (``until``), a person checks
+    DATEV."""
     with unit_of_work(engine, BOOKING_ACTOR) as db:
         db.execute(
             text(
