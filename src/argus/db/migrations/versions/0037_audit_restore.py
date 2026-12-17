@@ -25,7 +25,7 @@ A downgrade removes the function and the guard. Events already brought back stay
 they are part of the audit trail (NF-01).
 
 Revision ID: 0037
-Revises: 0030
+Revises: 0031
 Create Date: 2026-12-16
 """
 
@@ -34,7 +34,7 @@ from alembic import op
 from argus.db import run_script
 
 revision = "0037"
-down_revision = "0030"
+down_revision = "0031"
 branch_labels = None
 depends_on = None
 
