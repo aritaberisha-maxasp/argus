@@ -283,6 +283,16 @@ NOTES: dict[ExceptionReason, str] = {
 }
 
 
+# Held after the hand over, but Wise sent the money anyway (#242). Going back to the pool would
+# pay the vendor twice, so the page refuses it (migration 0039 refuses it too).
+SENT_ANYWAY = (
+    "Wise already sent the payment for this invoice, so the vendor got the money even though"
+    " it was held. It cannot go back to the pool, because the next payment run would pay it"
+    " again. Check with the vendor whether the money should come back. If Wise later reports"
+    " that it bounced back, the invoice can go back to the pool."
+)
+
+
 class NotResolvable(Exception):
     """No open exception of a case with this ID."""
 
@@ -376,7 +386,7 @@ def _note(
 
 _LOAD = """
     select e.id, e.reason, e.detail, e.resolved_at, e.case_id, c.kind, c.resume_status,
-           e.facts ->> 'problem' as problem,
+           e.facts ->> 'problem' as problem, case_wise_sent(e.case_id) as wise_sent,
            (select count(*) from exception_item o
             where o.case_id = e.case_id and o.resolved_at is null
               and o.id <> e.id) as others_open
@@ -399,6 +409,20 @@ def _describe(row: dict[str, object]) -> OpenCaseException:
     others = int(str(row["others_open"]))
     problem = str(row["problem"]) if row.get("problem") is not None else None
     choices = choices_for(reason, kind, resume, others, problem)
+    if reason is ExceptionReason.TRANSFER_TO_REMOVE and row.get("wise_sent"):
+        # The money already went out (#242): nothing to remove in Wise any more.
+        return OpenCaseException(
+            exception_id=int(str(row["id"])),
+            case_id=int(str(row["case_id"])),
+            kind=kind,
+            reason=reason,
+            reason_text=REASON_TEXT[reason],
+            detail=str(row["detail"]),
+            resume_status=resume,
+            others_open=others,
+            choices=(),
+            note=SENT_ANYWAY,
+        )
     return OpenCaseException(
         exception_id=int(str(row["id"])),
         case_id=int(str(row["case_id"])),
@@ -459,6 +483,8 @@ def resolve_from_page(
     if row["resolved_at"] is not None:
         raise AlreadyResolved(exception_id)
     found = _describe(row)
+    if found.note == SENT_ANYWAY:
+        raise BadResolution(SENT_ANYWAY)
     choice = next((c for c in found.choices if c.outcome is outcome), None)
     if choice is None:
         raise BadResolution("This exception cannot end that way here. Reload the list.")

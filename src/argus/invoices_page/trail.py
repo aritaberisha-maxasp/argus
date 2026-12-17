@@ -277,9 +277,17 @@ def _payment_text(event_type: str, details: dict[str, Any], what: str) -> str | 
         )
     if event_type == "wise_transfer_status_changed":
         status = str(details.get("new_status"))
+        # A bounce after sent takes the Paid status back (#242).
+        after_sent = (
+            ", after it was sent, so the vendor was not paid after all"
+            if details.get("old_status") == "outgoing_payment_sent"
+            and status != "outgoing_payment_sent"
+            else ""
+        )
         return (
             f"Wise reported transfer {details.get('wise_transfer_id')} in {run} as"
             f" {WISE_STATUS_TEXT.get(status, f'{_words(status)} (a status ARGUS does not know)')}"
+            + after_sent
         )
     if event_type == "payment_transfer_withdrawn":
         why = WITHDRAWN_TEXT.get(str(details.get("why")))
