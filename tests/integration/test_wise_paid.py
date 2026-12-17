@@ -11,6 +11,7 @@ ARGUS, and are not on ARGUS's allowlist.
 
 import json
 import os
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -259,15 +260,17 @@ def test_benjamin_puts_a_failed_invoice_back_in_the_pool(
     assert len(set(runs)) == 2
 
 
-def test_a_failed_invoice_cannot_be_rejected(app: Engine, vendor: str, standin: FastAPI) -> None:
-    """Money may have moved for a case in a run, so the database does not let it close (0002).
-    Benjamin puts it back in the pool and holds it instead."""
+def test_a_failed_invoice_is_rejected_only_by_a_person_with_a_reason(
+    app: Engine, vendor: str, standin: FastAPI
+) -> None:
+    """Since #242 a failed invoice may be closed as rejected, but only by a person with a
+    reason (tests/integration/test_wise_payment_notes.py has the rest)."""
     built, invoice, _, wise_id = handed_over(app, vendor, standin)
     wise_says(standin, wise_id, "cancelled")
     track(app, standin, built)
     (exception,) = open_exceptions(app, invoice)
 
-    with pytest.raises(CaseRuleBroken), unit_of_work(app, BENJAMIN) as db:
+    with pytest.raises(CaseRuleBroken), unit_of_work(app, RUN_ACTOR) as db:
         resolve_exception(
             db,
             exception.id,
@@ -276,6 +279,16 @@ def test_a_failed_invoice_cannot_be_rejected(app: Engine, vendor: str, standin: 
             case_to=S.CLOSED,
             closed_reason=ClosedReason.REJECTED,
         )
+    with unit_of_work(app, BENJAMIN) as db:
+        resolve_exception(
+            db,
+            exception.id,
+            Outcome.REJECTED,
+            resolution="Not ours",
+            case_to=S.CLOSED,
+            closed_reason=ClosedReason.REJECTED,
+        )
+    assert status_of(app, invoice) is S.CLOSED
 
 
 # --- AC: still waiting changes nothing; a status ARGUS does not know is not guessed ---
@@ -287,7 +300,11 @@ def test_a_waiting_transfer_changes_nothing(app: Engine, vendor: str, standin: F
     first = track(app, standin, built)  # the stand in starts at incoming_payment_waiting
     again = track(app, standin, built)
     wise_says(standin, wise_id, "processing")
-    third = track(app, standin, built)
+    # While it waits for funding, ARGUS reads it at most once an hour (#242).
+    with client_for(Through(standin)) as wise:
+        third = track_transfers(
+            app, wise, runs=[built.run_id], now=datetime.now(UTC) + timedelta(minutes=61)
+        )
 
     assert (first.changed, again.changed, third.changed) == (1, 0, 1)
     assert statuses(app, wise_id) == ["incoming_payment_waiting", "processing"]

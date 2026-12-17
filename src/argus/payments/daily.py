@@ -1,7 +1,7 @@
 """The payment step of the sweep (#47): build the run on its hand over day, prepare its
 transfers (#48), send Benjamin its summary (#49), hand it to Wise (#50), release a run that
-missed its day back to the pool (#50), mark invoices paid once Wise sent the money (#51), send
-stop notices.
+missed its day back to the pool (#50), mark invoices paid once Wise sent the money (#51), note a
+batch nobody funded for the digest (#242), send stop notices.
 
 The issue left it to the architect whether the daily job is the sweep or a job of its own. It is
 the sweep: it already runs every 5 minutes, holds a lock so only one runs at a time, has the
@@ -31,6 +31,7 @@ from argus.payments.paid import PaidPass, track_transfers
 from argus.payments.run import BuiltRun, build_due_run
 from argus.payments.summary import SummaryPass, send_summaries
 from argus.payments.transfers import TransferPass, prepare_transfers
+from argus.payments.unfunded import UnfundedPass, note_unfunded_runs
 from argus.wise.client import WiseClient
 
 log = logging.getLogger("argus.payments.daily")
@@ -58,6 +59,7 @@ class PaymentPass:
     handover: HandoverPass = field(default_factory=HandoverPass)
     released: HandoverPass = field(default_factory=HandoverPass)
     paid: PaidPass = field(default_factory=PaidPass)
+    unfunded: UnfundedPass = field(default_factory=UnfundedPass)
     notices: NoticePass = field(default_factory=NoticePass)
     failed: int = 0
 
@@ -104,6 +106,13 @@ def run_payments(engine: Engine, payments: Payments, today: date | None = None) 
         result.failed += result.paid.failed
     except Exception:
         log.exception("Wise transfer statuses could not be read, the next sweep tries again")
+        result.failed += 1
+    # A batch still waiting for funding 5 working days after the hand over goes in the digest.
+    try:
+        result.unfunded = note_unfunded_runs(engine, wise_set=payments.wise is not None)
+        result.failed += result.unfunded.failed
+    except Exception:
+        log.exception("Unfunded payment runs could not be noted, the next sweep tries again")
         result.failed += 1
     try:
         result.notices = send_stop_notices(engine, payments.notifier)

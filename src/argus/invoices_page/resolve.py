@@ -140,6 +140,15 @@ REMOVED_IN_WISE = Choice(
     " goes back to the payment pool, still held back if it was held.",
     case_to=CaseStatus.BOOKED,
 )
+# Rejecting an invoice whose payment failed for good (#242). The database allows it only then
+# (migration 0040).
+REJECT_FAILED_PAYMENT = Choice(
+    Outcome.REJECTED,
+    "Reject the invoice",
+    "The invoice closes as rejected and is never paid. ARGUS does not change DATEV: if the"
+    " invoice should not be paid at all, reverse its booking in DATEV yourself.",
+    ClosedReason.REJECTED,
+)
 BACK_TO_POOL_AFTER_FAILED = Choice(
     Outcome.PUT_BACK_IN_POOL,
     "Back to the pool",
@@ -276,9 +285,9 @@ NOTES: dict[ExceptionReason, str] = {
         " reject the invoice. If this stays, ask the admin to check the Wise connection."
     ),
     ExceptionReason.PAYMENT_FAILED: (
-        "Wise did not pay this invoice. Check why in Wise, then put it back in the pool. It"
-        " cannot be rejected here, because it was already in a payment run. To keep it from"
-        " being paid, hold it once it is back in the pool."
+        "Wise did not pay this invoice. Check why in Wise, then put it back in the pool, or"
+        " reject it if it should not be paid. Rejecting does not change DATEV: reverse the"
+        " booking there yourself. To pay it later instead, put it back in the pool and hold it."
     ),
 }
 
@@ -333,11 +342,20 @@ def choices_for(
     resume_status: CaseStatus | None,
     others_open: int,
     problem: str | None = None,
+    failed_final: bool = False,
 ) -> tuple[Choice, ...]:
     """The endings the page offers for this exception, safest first. ``problem`` is the
     problem a booking error names in its facts: a missing or changed G/L account can be sent
-    back for approval (#229)."""
+    back for approval (#229). ``failed_final`` says that the invoice's last transfer failed for
+    good and it is in no other run: a failed payment can then be rejected (#242)."""
     carry_on = _CARRY_ON.get(reason, (CARRY_ON,))
+    if (
+        reason is ExceptionReason.PAYMENT_FAILED
+        and failed_final
+        and kind is CaseKind.INCOMING_INVOICE
+        and others_open == 0
+    ):
+        return (*carry_on, REJECT_FAILED_PAYMENT)
     if (
         reason is ExceptionReason.BOOKING_ERROR
         and problem in SEND_BACK_PROBLEMS
@@ -387,6 +405,7 @@ def _note(
 _LOAD = """
     select e.id, e.reason, e.detail, e.resolved_at, e.case_id, c.kind, c.resume_status,
            e.facts ->> 'problem' as problem, case_wise_sent(e.case_id) as wise_sent,
+           case_payment_failed_final(e.case_id) as failed_final,
            (select count(*) from exception_item o
             where o.case_id = e.case_id and o.resolved_at is null
               and o.id <> e.id) as others_open
@@ -408,7 +427,8 @@ def _describe(row: dict[str, object]) -> OpenCaseException:
     resume = CaseStatus(str(row["resume_status"])) if row["resume_status"] else None
     others = int(str(row["others_open"]))
     problem = str(row["problem"]) if row.get("problem") is not None else None
-    choices = choices_for(reason, kind, resume, others, problem)
+    failed_final = bool(row.get("failed_final"))
+    choices = choices_for(reason, kind, resume, others, problem, failed_final)
     if reason is ExceptionReason.TRANSFER_TO_REMOVE and row.get("wise_sent"):
         # The money already went out (#242): nothing to remove in Wise any more.
         return OpenCaseException(
@@ -434,7 +454,9 @@ def _describe(row: dict[str, object]) -> OpenCaseException:
         others_open=others,
         choices=choices,
         note=_note(
-            reason, choices, any(c.closes for c in choices_for(reason, kind, resume, 0, problem))
+            reason,
+            choices,
+            any(c.closes for c in choices_for(reason, kind, resume, 0, problem, failed_final)),
         ),
     )
 
