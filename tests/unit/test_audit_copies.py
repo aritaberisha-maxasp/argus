@@ -1,6 +1,8 @@
 """The file format of the nightly audit copy (issue #83). No database or storage needed."""
 
+import json
 from datetime import UTC, date, datetime, timedelta, timezone
+from decimal import Decimal
 
 import pytest
 
@@ -9,6 +11,7 @@ from argus.audit.copies import (
     CopyUnreadable,
     MemoryCopyStore,
     decode,
+    dumps_exact,
     encode,
     event_record,
     name_for,
@@ -109,3 +112,37 @@ def test_the_memory_store_never_replaces_a_file() -> None:
     assert store.read(name_for(NIGHT)) == b"first"
     store.files["sha256/x"] = b"document"
     assert store.names() == [name_for(NIGHT)]
+
+
+@pytest.mark.req("NF-01")
+def test_numbers_in_details_keep_every_digit() -> None:
+    """The database hashes its own text of ``details``. A float would turn 1.0850 into 1.085
+    and the event could never be brought back after a restore (#116)."""
+    text = '{"big": 12345678901234567890.12, "list": [0.10, 3], "rate": 1.0850, "tiny": 0.0000001}'
+    record = event_record({**row(1), "details": text})
+    header = CopyHeader(NIGHT, 1, 1, 1, "00")
+
+    data = encode(header, [record])
+    assert text.encode() in data
+    copy = decode(name_for(NIGHT), data)
+    assert dumps_exact(copy.events[0]["details"]) == text
+    assert copy.events == [record]
+
+
+@pytest.mark.req("NF-01")
+def test_exact_json_writes_like_the_standard_library_otherwise() -> None:
+    value = {"b": [1, None, True, "ä"], "a": {"z": "x", "y": 2}}
+    assert dumps_exact(value) == json.dumps(value, sort_keys=True, ensure_ascii=False)
+    assert dumps_exact(Decimal("1E+2")) == "100"
+    with pytest.raises(ValueError, match="NaN"):
+        dumps_exact(Decimal("NaN"))
+
+
+@pytest.mark.req("NF-01")
+def test_line_separators_inside_a_string_do_not_split_the_event() -> None:
+    """Only a newline ends a line. A file name with U+2028 or a form feed must not make the
+    whole night's copy unreadable (review of PR 243)."""
+    odd = "a\u2028b\u2029c\x0cd\x1ce\x85f"
+    record = event_record({**row(1), "details": {"file": odd}})
+    copy = decode(name_for(NIGHT), encode(CopyHeader(NIGHT, 1, 1, 1, "00"), [record]))
+    assert copy.events[0]["details"]["file"] == odd
