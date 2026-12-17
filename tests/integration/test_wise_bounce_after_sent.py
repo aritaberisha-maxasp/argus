@@ -82,10 +82,11 @@ def track(app: Engine, standin: FastAPI, built: BuiltRun, now: datetime | None =
 
 
 def reads_nothing(app: Engine, built: BuiltRun, now: datetime | None = None) -> PaidPass:
-    """A pass where Wise must not be called at all."""
+    """A pass where Wise must not be called at all. A call would fail (Refuse) and be counted
+    as failed, so both counts must stay at 0 (review of PR 250)."""
     with client_for(Refuse()) as wise:
         result = track_transfers(app, wise, runs=[built.run_id], now=now)
-    assert result.read == 0
+    assert (result.read, result.failed) == (0, 0)
     return result
 
 

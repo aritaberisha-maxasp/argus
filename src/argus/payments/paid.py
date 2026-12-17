@@ -196,7 +196,7 @@ def track_transfers(
                     payment.wise_transfer_id,
                 )
                 result.ignored += 1
-            step = _read
+            step = partial(_read, at=moment)
         elif status and status != payment.last_status:
             step = partial(_record, status=status, result=result)
         else:
@@ -213,14 +213,14 @@ def track_transfers(
     return result
 
 
-def _read(db: Connection, payment: Any) -> None:
-    """A read of a sent transfer without news (#242). The database sets the time."""
+def _read(db: Connection, payment: Any, *, at: datetime) -> None:
+    """A read of a sent transfer without news (#242), at the time the pass compares with."""
     db.execute(
         text(
-            "insert into wise_transfer_read (wise_payment_id) values (:p)"
-            " on conflict (wise_payment_id) do update set read_at = default"
+            "insert into wise_transfer_read (wise_payment_id, read_at) values (:p, :at)"
+            " on conflict (wise_payment_id) do update set read_at = excluded.read_at"
         ),
-        {"p": payment.id},
+        {"p": payment.id, "at": at},
     )
 
 

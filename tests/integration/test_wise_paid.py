@@ -177,7 +177,7 @@ def test_after_sent_argus_does_not_read_the_transfer_again_the_same_day(
     with client_for(Refuse()) as wise:
         again = track_transfers(app, wise, runs=[built.run_id])
 
-    assert (again.read, again.changed) == (0, 0)
+    assert (again.read, again.changed, again.failed) == (0, 0, 0)
     assert status_of(app, invoice) is S.PAID
 
 
@@ -212,7 +212,8 @@ def test_a_failed_transfer_puts_its_invoice_in_the_queue_and_its_credit_note_bac
     assert (event["details"]["new_status"], event["details"]["kind"]) == (status, "failed")
     # Nothing more is read once Wise said it failed.
     with client_for(Refuse()) as wise:
-        assert track_transfers(app, wise, runs=[built.run_id]).read == 0
+        after = track_transfers(app, wise, runs=[built.run_id])
+    assert (after.read, after.failed) == (0, 0)
 
 
 def test_benjamin_puts_a_failed_invoice_back_in_the_pool(
