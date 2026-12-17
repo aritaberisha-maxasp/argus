@@ -56,6 +56,7 @@
     vendor_iban_missing: { label: "No IBAN", one: "Invoice without IBAN in DATEV", many: "Invoices without IBAN in DATEV" },
     payment_summary_not_sent: { label: "Run summary not sent", one: "Payment run without summary", many: "Payment runs without summary", flag: true },
     payment_handover_failed: { label: "Run not handed to Wise", one: "Payment run not handed over", many: "Payment runs not handed over", flag: true },
+    booking_not_found: { label: "Check in DATEV", one: "Booking to check in DATEV", many: "Bookings to check in DATEV" },
   };
 
   function reasonInfo(reason, text) {

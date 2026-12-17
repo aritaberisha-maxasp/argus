@@ -20,7 +20,7 @@ jobs:
     # needs no password.
     services:
       postgres:
-        image: postgres:16
+        image: public.ecr.aws/docker/library/postgres:16
         env:
           POSTGRES_USER: argus_owner
           POSTGRES_HOST_AUTH_METHOD: trust
@@ -53,7 +53,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/pg16"
           for tool in pg_dump pg_restore; do
-            printf "#!/bin/sh\nexec docker run --rm -i --network host postgres:16 %s \"\$@\"\n" "$tool" \
+            printf "#!/bin/sh\nexec docker run --rm -i --network host public.ecr.aws/docker/library/postgres:16 %s \"\$@\"\n" "$tool" \
               > "$RUNNER_TEMP/pg16/$tool"
             chmod +x "$RUNNER_TEMP/pg16/$tool"
           done
@@ -250,7 +250,7 @@ jobs:
     # steps against a local PostgreSQL, and the same smoke test.
     services:
       postgres:
-        image: postgres:16
+        image: public.ecr.aws/docker/library/postgres:16
         env:
           POSTGRES_USER: argus_owner
           POSTGRES_HOST_AUTH_METHOD: trust
@@ -321,7 +321,7 @@ jobs:
     # app image and the reset against a local PostgreSQL.
     services:
       postgres:
-        image: postgres:16
+        image: public.ecr.aws/docker/library/postgres:16
         env:
           POSTGRES_USER: argus_owner
           POSTGRES_HOST_AUTH_METHOD: trust

@@ -12,6 +12,7 @@ from argus.working_days import (
     previous_working_day,
     public_holidays,
     working_day_on_or_before,
+    working_days_later,
 )
 
 # Written out by hand, not computed, so a library update that moves a holiday fails here.
@@ -188,3 +189,35 @@ def test_every_day_2026_to_2030_has_a_nearby_working_day() -> None:
         assert is_working_day(before)
         assert timedelta(0) <= day - before <= timedelta(days=4)
         day += timedelta(days=1)
+
+
+# How long ARGUS looks for a booking after a lost answer (#228): same time, a working day later.
+@pytest.mark.parametrize(
+    ("sent", "until"),
+    [
+        # Wednesday 10:15 in Berlin: Thursday 10:15.
+        (datetime(2026, 12, 16, 9, 15, tzinfo=UTC), datetime(2026, 12, 17, 10, 15)),
+        # Friday: Monday.
+        (datetime(2026, 12, 18, 9, 15, tzinfo=UTC), datetime(2026, 12, 21, 10, 15)),
+        # Wednesday 23 Dec: Christmas Eve is a working day in Baden-Württemberg.
+        (datetime(2026, 12, 23, 9, 15, tzinfo=UTC), datetime(2026, 12, 24, 10, 15)),
+        # Thursday 24 Dec: 25 and 26 Dec are holidays, then the weekend.
+        (datetime(2026, 12, 24, 9, 15, tzinfo=UTC), datetime(2026, 12, 28, 10, 15)),
+        # Late on Friday in UTC is already Saturday in Berlin: Monday counts as the working day
+        # after it.
+        (datetime(2026, 12, 18, 23, 30, tzinfo=UTC), datetime(2026, 12, 21, 0, 30)),
+        # Thursday before Good Friday 2027 (26 Mar): Tuesday after Easter Monday.
+        (datetime(2027, 3, 25, 8, 0, tzinfo=UTC), datetime(2027, 3, 30, 9, 0)),
+    ],
+)
+def test_one_working_day_later_keeps_the_time_of_day_in_berlin(
+    sent: datetime, until: datetime
+) -> None:
+    found = working_days_later(sent, 1)
+    assert found.replace(tzinfo=None) == until
+    assert found.utcoffset() == ZoneInfo("Europe/Berlin").utcoffset(until)
+
+
+def test_one_working_day_later_refuses_a_naive_time() -> None:
+    with pytest.raises(ValueError, match="timezone"):
+        working_days_later(datetime(2026, 12, 16, 10, 0), 1)

@@ -3,7 +3,7 @@
 #   docker build --build-arg ARGUS_BUILD=<commit> -t argus .
 # The image holds no secret. In Azure every secret arrives as an environment variable from
 # Key Vault, and the database takes an Entra token instead of a password.
-FROM python:3.12-slim
+FROM public.ecr.aws/docker/library/python:3.12-slim
 
 # The commit the image is built from. /health shows it, so the smoke test knows the new
 # version is the one answering.

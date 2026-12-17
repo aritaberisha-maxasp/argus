@@ -150,7 +150,20 @@ BOOKING_SENTENCES = [
     (
         "datev_booking_unclear",
         {},
-        "DATEV holds the invoice number with another amount",
+        "DATEV holds the invoice number with another amount, or does not show it a working day"
+        " after the answer got lost",
+    ),
+    (
+        "datev_booking_not_found",
+        {"booking_id": 7, "looked_from": "2026-11-02", "looked_to": "2026-11-02"},
+        "ARGUS looked in DATEV for the booking of the invoice on 02.11.2026 and did not find it"
+        " yet. It sends nothing again by itself",
+    ),
+    (
+        "datev_booking_not_found",
+        {"booking_id": 7, "looked_from": "2026-01-01", "looked_to": "2026-11-20"},
+        "ARGUS looked in DATEV for the booking of the invoice from 01.01.2026 to 20.11.2026 and"
+        " did not find it yet. It sends nothing again by itself",
     ),
 ]
 
@@ -180,7 +193,18 @@ CREDIT_NOTE_SENTENCES = [
         {"refusal": "duplicate_document_number"},
         "DATEV refused the booking: it already holds the credit note number",
     ),
-    ("datev_booking_unclear", {}, "DATEV holds the credit note number with another amount"),
+    (
+        "datev_booking_unclear",
+        {},
+        "DATEV holds the credit note number with another amount, or does not show it a working"
+        " day after the answer got lost",
+    ),
+    (
+        "datev_booking_not_found",
+        {"booking_id": 7, "looked_from": "2026-11-02", "looked_to": "2026-11-02"},
+        "ARGUS looked in DATEV for the booking of the credit note on 02.11.2026 and did not find"
+        " it yet. It sends nothing again by itself",
+    ),
     (
         "payment_run_case_added",
         {

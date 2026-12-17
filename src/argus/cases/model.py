@@ -97,6 +97,10 @@ class ExceptionReason(StrEnum):
     # A payment run was not handed over to Wise on its hand over day and went back to the pool,
     # or Wise did not take it the way ARGUS handed it over. It belongs to the run (#50).
     PAYMENT_HANDOVER_FAILED = "payment_handover_failed"
+    # DATEV's answer to a booking got lost, and a working day later DATEV still does not show
+    # it. ARGUS sends nothing again by itself: a person checks DATEV and says it is there
+    # (fixed in DATEV, ARGUS looks again) or not (retried, ARGUS sends it once more) (#228).
+    BOOKING_NOT_FOUND = "booking_not_found"
 
 
 class Outcome(StrEnum):
