@@ -81,6 +81,8 @@ class RestoreResult:
     copied_events_checked: int
     copied_events_differing: list[int]
     dry_run: bool = False
+    next_ids: dict[str, int] | None = None
+    """The next free ID of each table whose lost records the brought back events name."""
 
     @property
     def ok(self) -> bool:
@@ -331,6 +333,7 @@ def restore_events(
     if not run_by or any(ch.isspace() for ch in run_by):
         raise RestoreRefused("say who runs the restore, as one word with no spaces")
     own_event: int | None = None
+    reserved: dict[str, int] | None = None
     try:
         with engine.begin() as connection:
             plan = plan_restore(connection, copies, stopped_at)
@@ -363,6 +366,11 @@ def restore_events(
                         " where event_type = 'audit_events_restored'"
                     )
                 ).scalar_one()
+                # The brought back events name lost records by ID. New records must never get
+                # one of those IDs, or a trail would show another record's history (#117).
+                reserved = connection.execute(
+                    text("select audit_restore_reserve_ids(:by)"), {"by": run_by}
+                ).scalar_one()
     except DBAPIError as error:
         raise RestoreRefused(f"the database refused: {_database_message(error)}") from error
     with engine.connect() as connection:
@@ -373,6 +381,7 @@ def restore_events(
         stopped_at=stopped_at,
         written=0 if dry_run else len(plan.events),
         own_event_seq=own_event,
+        next_ids=reserved,
         chain_whole=whole,
         copied_events_checked=checked,
         copied_events_differing=differing,
@@ -414,6 +423,11 @@ def report_lines(result: RestoreResult, *, dry_run: bool = False) -> list[str]:
         lines.append("brought back: nothing, the restore holds every copied event")
     if result.own_event_seq is not None:
         lines.append(f"own event: chain number {result.own_event_seq} (audit_events_restored)")
+    if result.next_ids:
+        lines.append(
+            "IDs of lost records reserved, next free: "
+            + ", ".join(f"{table} {number}" for table, number in sorted(result.next_ids.items()))
+        )
     lines.append("hash chain: " + ("whole" if result.chain_whole else "BROKEN or with gaps"))
     if not dry_run:
         lines.append(

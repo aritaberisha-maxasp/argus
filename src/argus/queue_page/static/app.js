@@ -57,6 +57,7 @@
     payment_summary_not_sent: { label: "Run summary not sent", one: "Payment run without summary", many: "Payment runs without summary", flag: true },
     payment_handover_failed: { label: "Run not handed to Wise", one: "Payment run not handed over", many: "Payment runs not handed over", flag: true },
     booking_not_found: { label: "Check in DATEV", one: "Booking to check in DATEV", many: "Bookings to check in DATEV" },
+    restored_lost_window: { label: "Check after restore", one: "Item to check after a restore", many: "Items to check after a restore", flag: true },
   };
 
   function reasonInfo(reason, text) {

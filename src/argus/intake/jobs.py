@@ -21,6 +21,8 @@ anything, so a run that starts twice or late does no harm.
   Azure starts it once a day in the morning. It needs only the database and the Graph client
   that may send the notice, and refuses to start without ``ARGUS_REMINDER_FORWARD_TO``. The
   sweep hands the statement emails to the import (:mod:`argus.intake.statements`).
+- ``python -m argus.intake resweep --from <time> --to <time>``: not scheduled. Run by hand once
+  after a database restore, before ARGUS starts again (#117, :mod:`argus.intake.resweep`).
 
 Exit code 0 when the run went through clean, 1 when it failed as a whole (the database or the
 mailbox could not be reached, a setting is missing) or any single email failed. A failed email
@@ -248,6 +250,16 @@ STATEMENT_REMINDER_CALLS: Final = frozenset({GraphCall.SEND_NOTICE})
 # person on its stored approval request. A client of its own, with this call only, so no other
 # step of the sweep can send one, and it can send nothing else.
 APPROVAL_REQUEST_CALLS: Final = frozenset({GraphCall.SEND_APPROVAL_REQUEST})
+# The re-sweep after a database restore (#117): read the Inbox and the ARGUS folders, read an
+# email as received and find the folders. It never moves, deletes, forwards or sends.
+RESWEEP_CALLS: Final = frozenset(
+    {
+        GraphCall.LIST_INBOX,
+        GraphCall.READ_EMAIL,
+        GraphCall.FIND_FOLDERS,
+        GraphCall.LIST_ARGUS_FOLDER,
+    }
+)
 
 
 @dataclass

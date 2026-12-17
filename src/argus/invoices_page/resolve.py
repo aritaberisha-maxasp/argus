@@ -215,6 +215,12 @@ _NEVER_CLOSE = frozenset(
 
 # A sentence for the page when the exception cannot end here, or only partly.
 NOTES: dict[ExceptionReason, str] = {
+    ExceptionReason.RESTORED_LOST_WINDOW: (
+        "This came in during the time a database restore lost, and ARGUS took it in again."
+        " Check in Outlook, DATEV and Wise what already happened to it in that time (forwarded,"
+        " sent for approval, booked, paid). Carry on only if nothing would happen twice;"
+        " otherwise reject or close it."
+    ),
     ExceptionReason.VALUES_TO_CHECK: (
         "To correct the invoice number, amount or currency, open it in the exception queue."
     ),

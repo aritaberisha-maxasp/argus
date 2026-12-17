@@ -211,12 +211,19 @@ Pointing ARGUS at another server is not automated. The templates name the server
 
    It writes nothing and exits with 1 when the copies do not continue the restored chain (it names the chain number), when the database has events written after the old database stopped that are not in the copies (ARGUS ran on the restored database before this step), or when you are not the owner (`argus_app` can never run it). After A the restore is often newer than the newest copy, because the copies run at night: then it says there is nothing to bring back, still prints the lost window and exits with 0. Otherwise it writes the copied events back with their original chain number, time, content and hashes, and one event of its own, `audit_events_restored`, that names the copy files, the chain numbers and you. All in one transaction: either everything or nothing.
 5. Run `tools/restore_check.py --audit-copy ...` again. It must now count 0 events "newer than the backup".
-6. Put the output of both commands into the restore record. The command prints only counts, chain numbers, times, hashes and file names. Its "lost window" line is the time whose cases, emails and documents the restore lost: that is what the sweep after a restore (#117) takes in again. Its "no copy at all" line is the part after the newest nightly copy, where even the audit history is gone; say so in the record.
-7. Only then start ARGUS again. The nightly audit check (#83) then finds nothing missing or changed for the brought back range.
+6. Put the output of both commands into the restore record. The command prints only counts, chain numbers, times, hashes and file names. Its "lost window" line is the time whose cases, emails and documents the restore lost. Its "no copy at all" line is the part after the newest nightly copy, where even the audit history is gone; say so in the record. When it brought events back, it also reserved the IDs of the lost records ("IDs of lost records reserved"), so a new case never gets the ID, and so the trail, of a lost one.
+7. Take in the emails of the lost window again, with ARGUS still stopped. Run it like the sweep job, with the same settings (the job's environment, as argus_app), and give the window of step 6:
+
+   ```
+   python -m argus.intake resweep --from <start of the lost window> --to <end of the lost window>
+   ```
+
+   It finds every email received in the window in the Inbox and in every ARGUS folder, and every email the brought back history knows that is no longer in the mailbox, from the document store. It records, stores and sorts each one again and opens its cases, but forwards, sends, moves and deletes nothing. A case (or an email without a case) goes to the exception queue as "Taken in again after a database restore" when its history shows something that already went outside ARGUS (a forwarded reminder, an approval request, a DATEV booking, a Wise step), when it has no history, or when ARGUS sorts it differently now. Someone checks those in the exception queue before they carry on. It prints counts only; put them into the restore record. Run it again if it says some failed: emails it already took in are skipped.
+8. Only then start ARGUS again. The nightly audit check (#83) then finds nothing missing or changed for the brought back range. The sweep routes and files the emails of the window that are still in the Inbox, and forwards no reminder that waits for a person. Emails taken in from an ARGUS folder or the document store stay where they are.
 
 ## Restore record
 
-Write every restore here: the date, which backup, who, when the old database stopped, the output of `tools/restore_check.py` before and after, and, when the restore lost events, the output of `python -m argus.audit restore-events` (both the dry run and the real run).
+Write every restore here: the date, which backup, who, when the old database stopped, the output of `tools/restore_check.py` before and after, and, when the restore lost events, the output of `python -m argus.audit restore-events` (both the dry run and the real run) and of `python -m argus.intake resweep`.
 
 ### 6 Nov 2026: rehearsal without Azure (#82)
 

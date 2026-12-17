@@ -71,6 +71,9 @@ REASON_TEXT: dict[ExceptionReason, str] = {
     ExceptionReason.BOOKING_NOT_FOUND: (
         "The answer from DATEV got lost and DATEV does not show the booking"
     ),
+    ExceptionReason.RESTORED_LOST_WINDOW: (
+        "Taken in again after a database restore: check what happened in the lost window"
+    ),
 }
 
 
