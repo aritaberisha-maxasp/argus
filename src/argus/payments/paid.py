@@ -15,7 +15,8 @@ outside any unit of work. Then, for each transfer whose status changed, in one u
   next time;
 - **still waiting** (not funded yet, processing): nothing changes;
 - **a status ARGUS does not know** is recorded and logged, never guessed: the cases stay as
-  they are.
+  they are. The database puts it in the next daily digest, once per transfer and status
+  (migration 0040).
 
 Only the cases still in the transfer's run are moved. A case that left the run (removed in Wise
 after a hold, #47, or back in the pool) may be in a later run with a transfer of its own, so a
@@ -24,7 +25,8 @@ the vendor may be paid twice: the run goes to the exception queue
 (``payment_handover_failed``, problem ``sent_after_leaving_run``) so Benjamin checks the later
 run before he funds it (review of PR 238).
 
-Once Wise reports failed, ARGUS stops reading that transfer. After sent it reads the transfer
+While a transfer waits for funding, ARGUS reads it at most once an hour. Once Wise reports
+failed, ARGUS stops reading that transfer. After sent it reads the transfer
 once a day for 30 calendar days more, because the vendor's bank can still send the money back
 (#242). A bounce or refund after sent takes the Paid status back: each invoice of the transfer
 still in its run goes from Paid to the exception queue as ``payment_failed`` with a sentence
@@ -62,6 +64,8 @@ BOUNCED = frozenset({"bounced_back", "funds_refunded"})
 # How long and how often ARGUS reads a transfer after sent (PO defaults on #242).
 READ_SENT_FOR = timedelta(days=30)
 READ_SENT_EVERY = timedelta(days=1)
+# While a transfer waits for funding, at most one read an hour (PO default on #242).
+READ_WAITING_EVERY = timedelta(hours=1)
 WAITING = frozenset(
     {
         "incoming_payment_waiting",
@@ -131,21 +135,27 @@ class PaidPass:
     failed: int = 0  # transfers ARGUS could not read or record
 
 
-# Transfers handed over whose last word from Wise is still to come, and sent transfers that
-# may still bounce: read once a day for 30 days after sent (#242).
+# Transfers handed over whose last word from Wise is still to come, at most once an hour while
+# they wait for funding, and sent transfers that may still bounce: once a day for 30 days after
+# sent (#242).
 _OPEN = """
-    select w.id, w.wise_transfer_id, w.run_id, r.planned_on,
-           wise_transfer_last_status(w.id) as last_status
+    select w.id, w.wise_transfer_id, w.run_id, r.planned_on, last.status as last_status
     from wise_payment w
     join payment_run r on r.id = w.run_id
+    left join lateral (
+      select s.status, s.seen_at from wise_transfer_status s
+      where s.wise_payment_id = w.id order by s.id desc limit 1
+    ) last on true
     left join lateral (
       select s.seen_at from wise_transfer_status s
       where s.wise_payment_id = w.id and s.status = 'outgoing_payment_sent'
     ) sent on true
     left join wise_transfer_read rd on rd.wise_payment_id = w.id
     where r.handed_over_at is not null and w.wise_transfer_id is not null
-      and (not wise_transfer_final(w.id)
-           or (wise_transfer_last_status(w.id) = 'outgoing_payment_sent'
+      and ((not wise_transfer_final(w.id)
+            and (wise_status_kind(last.status) is distinct from 'waiting'
+                 or greatest(last.seen_at, rd.read_at) <= :now - :read_waiting))
+           or (last.status = 'outgoing_payment_sent'
                and sent.seen_at > :now - :read_for
                and greatest(sent.seen_at, rd.read_at) <= :now - :read_every))
     order by w.id
@@ -170,7 +180,12 @@ def track_transfers(
             r
             for r in connection.execute(
                 text(_OPEN),
-                {"now": moment, "read_for": READ_SENT_FOR, "read_every": READ_SENT_EVERY},
+                {
+                    "now": moment,
+                    "read_for": READ_SENT_FOR,
+                    "read_every": READ_SENT_EVERY,
+                    "read_waiting": READ_WAITING_EVERY,
+                },
             )
             if runs is None or r.run_id in runs
         ]
@@ -199,6 +214,9 @@ def track_transfers(
             step = _read
         elif status and status != payment.last_status:
             step = partial(_record, status=status, result=result)
+        elif status_kind(status) == "waiting":
+            # Still waiting for funding: note the read, so the next one waits an hour.
+            step = _read
         else:
             continue
         try:
@@ -214,7 +232,8 @@ def track_transfers(
 
 
 def _read(db: Connection, payment: Any) -> None:
-    """A read of a sent transfer without news (#242). The database sets the time."""
+    """A read without news of a sent or a waiting transfer (#242). The database sets the
+    time."""
     db.execute(
         text(
             "insert into wise_transfer_read (wise_payment_id) values (:p)"

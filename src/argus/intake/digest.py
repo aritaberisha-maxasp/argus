@@ -6,7 +6,14 @@ text, no sender, no subject and nothing from an email or a document, because the
 hold personal data and an email can be forwarded anywhere (NF-03). The link opens the queue
 page, which asks for sign in and shows the rest to the roles allowed to see it (NF-03).
 
-No open exceptions, no digest: nothing is sent and nothing is recorded.
+The digest also lists payment lines once (#242, migration 0040): a batch still waiting for
+funding in Wise 5 working days after the hand over, and a Wise status ARGUS does not know. Each
+holds only the run date, counts, totals, the Wise transfer ID, invoice numbers and the status
+code Wise sent (lowercase letters and underscores, checked by the database). A line is marked
+listed with the day when the draft is recorded, so it is never listed again. In shadow mode no
+line is listed.
+
+No open exceptions and no payment line, no digest: nothing is sent and nothing is recorded.
 
 Once a day, even when the job starts twice or crashes halfway. The steps follow the reminder
 forward (#27):
@@ -48,6 +55,7 @@ from sqlalchemy import Connection, Engine, text
 from argus.cases.model import Actor
 from argus.cases.store import record_event, unit_of_work
 from argus.intake.graph import GraphApiError, GraphCallRefused
+from argus.intake.mode import IntakeMode, intake_mode
 from argus.queue_page.views import QueueRow, queue_rows
 from argus.working_days import BERLIN, berlin_date
 
@@ -99,6 +107,7 @@ class DigestResult:
     outcome: str
     exception_count: int = 0
     draft_message_id: str | None = None
+    payment_line_count: int = 0
 
     @property
     def ok(self) -> bool:
@@ -125,18 +134,86 @@ def _age(days: int) -> str:
     return f"{days} working day{'' if days == 1 else 's'}"
 
 
-def render_digest(rows: Sequence[QueueRow], app_url: str, day: date) -> tuple[str, str]:
+@dataclass(frozen=True)
+class PaymentLine:
+    """A payment line for the digest (#242). ``facts`` are filled in by the database."""
+
+    line_id: int
+    kind: str  # unfunded_batch or unknown_wise_status
+    wise_status: str | None
+    facts: Mapping[str, Any]
+
+
+_PAYMENT_LINES = """
+    select id, kind, wise_status, facts from payment_digest_line
+    where listed_on is null order by id
+"""
+
+
+def payment_lines(connection: Connection) -> list[PaymentLine]:
+    """The payment lines not listed yet. None in shadow mode."""
+    if intake_mode(connection) is not IntakeMode.LIVE:
+        return []
+    return [
+        PaymentLine(r.id, r.kind, r.wise_status, r.facts)
+        for r in connection.execute(text(_PAYMENT_LINES))
+    ]
+
+
+def _money(minor: int, currency: str) -> str:
+    return f"{currency} {minor / 100:,.2f}"
+
+
+def payment_line_text(line: PaymentLine) -> str:
+    """One payment line in plain words. Only dates, numbers, invoice numbers and the status code
+    Wise sent."""
+    planned = date.fromisoformat(str(line.facts.get("planned_on")))
+    run = f"Payment run planned {planned:%d.%m.%Y}"
+    if line.kind == "unfunded_batch":
+        transfers = int(line.facts.get("transfers") or 0)
+        totals = dict(line.facts.get("totals") or {})
+        total = ", ".join(_money(int(totals[c]), c) for c in sorted(totals))
+        noun = "transfer still waits" if transfers == 1 else "transfers still wait"
+        return (
+            f"{run}: {transfers} {noun} for funding in Wise, 5 working days after the hand"
+            f" over. Total {total}. Fund the batch in Wise, or cancel it there."
+        )
+    numbers = ", ".join(str(n) for n in line.facts.get("invoice_numbers") or [])
+    return (
+        f"{run}: Wise reports transfer {line.facts.get('wise_transfer_id')} for invoice"
+        f' {numbers} as "{line.wise_status}", a status ARGUS does not know. The invoices stay'
+        " as they are. Check the transfer in Wise."
+    )
+
+
+def _subject(count: int, lines: int, day: date) -> str:
+    noun = "exception" if count == 1 else "exceptions"
+    if not lines:
+        return f"ARGUS: {count} open {noun} on {day:%d.%m.%Y}"
+    payment = f"{lines} payment {'note' if lines == 1 else 'notes'}"
+    if not count:
+        return f"ARGUS: {payment} on {day:%d.%m.%Y}"
+    return f"ARGUS: {count} open {noun} and {payment} on {day:%d.%m.%Y}"
+
+
+def render_digest(
+    rows: Sequence[QueueRow],
+    app_url: str,
+    day: date,
+    lines: Sequence[PaymentLine] = (),
+) -> tuple[str, str]:
     """The subject and the HTML body of the digest. Only fixed words, numbers, dates and links:
-    nothing from an email, a document or the detail text (NF-03)."""
+    nothing from an email, a document or the detail text (NF-03). Payment lines add run dates,
+    totals, invoice numbers and Wise transfer IDs (#242)."""
     count = len(rows)
     noun = "exception" if count == 1 else "exceptions"
-    subject = f"ARGUS: {count} open {noun} on {day:%d.%m.%Y}"
+    subject = _subject(count, len(lines), day)
     queue = html.escape(f"{app_url}/queue", quote=True)
-    lines = []
+    table = []
     for row in rows[:MAX_LINES]:
         link = html.escape(f"{app_url}/queue?exception={row.exception_id}", quote=True)
         opened = berlin_date(row.opened_at)
-        lines.append(
+        table.append(
             "<tr>"
             f"<td>{html.escape(row.reason_text)}</td>"
             f"<td>{html.escape(_age(row.age_working_days))}</td>"
@@ -151,17 +228,31 @@ def render_digest(rows: Sequence[QueueRow], app_url: str, day: date) -> tuple[st
             f"<p>{rest} more open {'exception is' if rest == 1 else 'exceptions are'} on the "
             f'<a href="{queue}">exception queue</a>.</p>'
         )
-    body = (
-        "<html><body>"
+    payments = ""
+    if lines:
+        payments = (
+            "<p>Payments to check, listed once:</p><ul>"
+            + "".join(f"<li>{html.escape(payment_line_text(line))}</li>" for line in lines)
+            + "</ul>"
+        )
+    exceptions = (
         f"<p>Good morning. {count} open {noun} in ARGUS need a person, oldest first.</p>"
         "<table>"
         "<tr><th>Reason</th><th>Age</th><th>Opened</th><th>Link</th></tr>"
-        + "".join(lines)
+        + "".join(table)
         + "</table>"
         + more
+        if count
+        else "<p>Good morning. No exception is open in ARGUS.</p>"
+    )
+    body = (
+        "<html><body>"
+        + exceptions
+        + payments
         + f'<p>All open exceptions: <a href="{queue}">exception queue</a>. '
         "The links ask you to sign in.</p>"
-        "<p>This email is sent by ARGUS once a day while exceptions are open.</p>"
+        "<p>This email is sent by ARGUS once a day while exceptions are open or a payment"
+        " needs a look.</p>"
         "</body></html>"
     )
     return subject, body
@@ -229,9 +320,16 @@ def digest_lock(engine: Engine) -> Iterator[bool]:
                 )
 
 
-def _record_draft(engine: Engine, day: date, draft_id: str, rows: Sequence[QueueRow]) -> str:
-    """Step 3: record the draft, unless another run recorded one for this day first. Returns
-    the recorded draft's ID, which is the only one ever sent."""
+def _record_draft(
+    engine: Engine,
+    day: date,
+    draft_id: str,
+    rows: Sequence[QueueRow],
+    lines: Sequence[PaymentLine] = (),
+) -> str:
+    """Step 3: record the draft, unless another run recorded one for this day first, and mark
+    its payment lines listed. Returns the recorded draft's ID, which is the only one ever
+    sent."""
     with unit_of_work(engine, DIGEST_ACTOR) as db:
         _lock_day(db)
         existing = _recorded(db, day).draft_message_id
@@ -244,6 +342,15 @@ def _record_draft(engine: Engine, day: date, draft_id: str, rows: Sequence[Queue
             "exception_count": len(rows),
             "exception_ids": [row.exception_id for row in rows],
         }
+        if lines:
+            details["payment_line_ids"] = [line.line_id for line in lines]
+            db.execute(
+                text(
+                    "update payment_digest_line set listed_on = :day"
+                    " where id = any(:ids) and listed_on is null"
+                ),
+                {"day": day, "ids": [line.line_id for line in lines]},
+            )
         record_event(db, DRAFTED, details=details)
     return draft_id
 
@@ -300,6 +407,7 @@ def send_daily_digest(
         with engine.connect() as connection:
             recorded = _recorded(connection, day)
             rows = [] if recorded.draft_message_id else queue_rows(connection)
+            lines = [] if recorded.draft_message_id else payment_lines(connection)
         if recorded.finished_outcome is not None:
             return DigestResult(
                 day, "already_finished", recorded.exception_count, recorded.draft_message_id
@@ -307,12 +415,18 @@ def send_daily_digest(
         draft_id = recorded.draft_message_id
         count = recorded.exception_count
         if draft_id is None:
-            if not rows:
-                log.info("No open exceptions on %s, no digest", day)
+            if not rows and not lines:
+                log.info("No open exceptions and no payment lines on %s, no digest", day)
                 return DigestResult(day, "nothing_open")
-            subject, body = render_digest(rows, app_url, day)
-            draft_id = _record_draft(engine, day, graph.create_digest(subject, body), rows)
+            subject, body = render_digest(rows, app_url, day, lines)
+            draft_id = _record_draft(engine, day, graph.create_digest(subject, body), rows, lines)
             count = len(rows)
         outcome = _finish(engine, day, draft_id, _send(graph, draft_id))
-        log.info("Digest for %s finished: %s, %d exception(s)", day, outcome, count)
-        return DigestResult(day, outcome, count, draft_id)
+        log.info(
+            "Digest for %s finished: %s, %d exception(s), %d payment line(s)",
+            day,
+            outcome,
+            count,
+            len(lines),
+        )
+        return DigestResult(day, outcome, count, draft_id, len(lines))
