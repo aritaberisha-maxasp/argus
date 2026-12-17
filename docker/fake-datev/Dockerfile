@@ -2,7 +2,7 @@
 # in Azure runs the fake DATEV from docker/demo/Dockerfile instead (#124, ADR 0009).
 # Build from the repository root:
 #   docker build -f docker/fake-datev/Dockerfile -t argus-fake-datev .
-FROM python:3.12-slim
+FROM public.ecr.aws/docker/library/python:3.12-slim
 
 WORKDIR /app
 COPY pyproject.toml README.md ./

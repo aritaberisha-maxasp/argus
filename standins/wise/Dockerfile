@@ -1,6 +1,6 @@
 # Wise stand in for development and CI (ADR 0004). Build from the repository root:
 #   docker build -f standins/wise/Dockerfile -t argus-wise-standin .
-FROM python:3.12-slim
+FROM public.ecr.aws/docker/library/python:3.12-slim
 
 RUN pip install --no-cache-dir "fastapi==0.115.12" "uvicorn==0.34.2" \
     && useradd --create-home standin

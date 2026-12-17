@@ -1,6 +1,6 @@
 # Fake Microsoft Graph for development and CI (ADR 0003). Build from the repository root:
 #   docker build -f standins/graph/Dockerfile -t argus-graph-standin .
-FROM python:3.12-slim
+FROM public.ecr.aws/docker/library/python:3.12-slim
 
 RUN pip install --no-cache-dir "fastapi==0.115.12" "uvicorn==0.34.2" \
     && useradd --create-home standin
