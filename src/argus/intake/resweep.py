@@ -36,6 +36,14 @@ copied event, or its history is gone), when its history shows a step that went o
 differently now. The open exception stops the case, the sweep forwards no reminder with it and
 the database refuses such a forward (migration 0038).
 
+Records that are in the restore are checked too: each case or bank statement that the brought
+back history names with an outward step (also through its payment run, and
+:data:`OUTWARD_STATEMENT`) goes to the exception queue the same way, because the restored
+database still shows it as it was at the backup.
+
+What happened after the newest copy cannot be seen at all. The output names that stretch and
+the runbook has the person check Outlook sent items, DATEV and Wise for it.
+
 The result holds counts only, never a sender, a subject or content (NF-03).
 """
 
@@ -93,6 +101,7 @@ OUTWARD_CASE = frozenset(
         "datev_booking_unclear",
         "wise_transfer_added",
         "wise_transfer_status_changed",
+        "payment_stop_notice_sent",
     }
 )
 OUTWARD_RUN = frozenset(
@@ -103,6 +112,7 @@ OUTWARD_RUN = frozenset(
         "wise_batch_group_completed",
     }
 )
+OUTWARD_STATEMENT = frozenset({"bank_notice_sent"})
 
 DETAIL = (
     "This email came in during the time a database restore lost. ARGUS took it in again"
@@ -114,6 +124,16 @@ WHY = {
     " for example forwarded it, asked for approval, booked it in DATEV or paid it in Wise.",
     "sorted_differently": "ARGUS sorted it differently before the restore ({before}, now {now}).",
 }
+IN_RESTORE_DETAIL = (
+    "This {what} is in the restored database, but the history brought back after the restore"
+    " shows that ARGUS already did something outside ARGUS with it after the backup ({steps})."
+    " The database still shows it as it was at the backup. Check in Outlook, DATEV and Wise"
+    " what already happened before it carries on, so nothing happens twice."
+)
+UNSEEN = (
+    "not in any copy: from {start} to {end} ARGUS cannot tell what it sent or did; check"
+    " Outlook sent items, DATEV and Wise for that time and note it in the restore record"
+)
 
 
 class ResweepRefused(Exception):
@@ -137,6 +157,11 @@ class History:
 
     emails: dict[int, OldEmail] = field(default_factory=dict)
     newest_copied_at: datetime | None = None
+    # Outward steps by the record they name, also for records that are in the restore.
+    case_outward: dict[int, set[str]] = field(default_factory=dict)
+    run_outward: dict[int, set[str]] = field(default_factory=dict)
+    statement_outward: dict[int, set[str]] = field(default_factory=dict)
+    run_cases: dict[int, set[int]] = field(default_factory=dict)
 
     def by_graph_id(self, graph_message_id: str) -> OldEmail | None:
         return next(
@@ -158,17 +183,27 @@ class ResweepResult:
     classified: int = 0
     cases: int = 0
     flagged: int = 0
+    in_restore_flagged: int = 0
     failed: int = 0
     findings: dict[str, int] = field(default_factory=dict)
+    unseen_from: datetime | None = None
+    unseen_to: datetime | None = None
 
     def lines(self) -> list[str]:
         found = ", ".join(f"{k} {v}" for k, v in sorted(self.findings.items())) or "none"
+        unseen = []
+        if self.unseen_to is not None:
+            start = self.unseen_from.isoformat() if self.unseen_from else "the start of the window"
+            unseen = [UNSEEN.format(start=start, end=self.unseen_to.isoformat())]
         return [
             f"emails in the window: {self.listed} found, {self.already_known} already known",
             f"taken in again: {self.taken_in} ({self.from_document_store} only from the"
             f" document store), {self.stored_only} stored only, {self.statements} handed to"
             f" the statement import, {self.classified} sorted, {self.cases} cases opened",
             f"for a person to check: {self.flagged} ({found})",
+            f"records in the restore with an outward step after the backup, for a person to"
+            f" check: {self.in_restore_flagged}",
+            *unseen,
             f"failed: {self.failed}",
         ]
 
@@ -204,7 +239,7 @@ def load_history(connection: Connection) -> History:
         connection.execute(
             text(
                 "select chain_seq, occurred_at, event_type, email_id, case_id, payment_run_id,"
-                " details from audit_event where chain_seq between :first and :last"
+                " statement_id, details from audit_event where chain_seq between :first and :last"
                 " order by chain_seq"
             ),
             {"first": first, "last": last},
@@ -214,12 +249,12 @@ def load_history(connection: Connection) -> History:
     )
     history = History()
     case_email: dict[int, int] = {}
-    run_cases: dict[int, set[int]] = {}
-    case_steps: list[tuple[int, str]] = []
-    run_steps: list[tuple[int, str]] = []
+    statement_email: dict[int, int] = {}
+    run_cases = history.run_cases
     for row in rows:
         kind, email_id, case_id = row["event_type"], row["email_id"], row["case_id"]
         run_id, details = row["payment_run_id"], row["details"] or {}
+        statement_id = row["statement_id"]
         if row["chain_seq"] == last:
             history.newest_copied_at = row["occurred_at"]
         if email_id is not None:
@@ -234,19 +269,26 @@ def load_history(connection: Connection) -> History:
                 old.outward.add(kind)
             if case_id is not None:
                 case_email[case_id] = email_id
+            if statement_id is not None:
+                statement_email[statement_id] = email_id
         if case_id is not None and run_id is not None:
             run_cases.setdefault(run_id, set()).add(case_id)
         if case_id is not None and kind in OUTWARD_CASE:
-            case_steps.append((case_id, kind))
+            history.case_outward.setdefault(case_id, set()).add(kind)
         if run_id is not None and kind in OUTWARD_RUN:
-            run_steps.append((run_id, kind))
-    for case_id, kind in case_steps:
+            history.run_outward.setdefault(run_id, set()).add(kind)
+        if statement_id is not None and kind in OUTWARD_STATEMENT:
+            history.statement_outward.setdefault(statement_id, set()).add(kind)
+    for case_id, kinds in history.case_outward.items():
         if case_id in case_email:
-            history.emails[case_email[case_id]].outward.add(kind)
-    for run_id, kind in run_steps:
+            history.emails[case_email[case_id]].outward |= kinds
+    for run_id, kinds in history.run_outward.items():
         for case_id in run_cases.get(run_id, ()):
             if case_id in case_email:
-                history.emails[case_email[case_id]].outward.add(kind)
+                history.emails[case_email[case_id]].outward |= kinds
+    for statement_id, kinds in history.statement_outward.items():
+        if statement_id in statement_email:
+            history.emails[statement_email[statement_id]].outward |= kinds
     return history
 
 
@@ -257,6 +299,7 @@ class Found:
     message: InboxMessage
     source: str
     raw: bytes | None = None  # only for an email read from the document store
+    unreadable: bool = False  # the document store could not give it; counted as failed
 
 
 def _in_window(message: InboxMessage, start: datetime, end: datetime) -> bool:
@@ -288,7 +331,14 @@ def find_emails(
             continue
         if old.raw_sha256 is None:
             continue  # seen but never stored: nothing to take in again
-        raw = documents.get(old.raw_sha256)
+        try:
+            raw = documents.get(old.raw_sha256)
+        except Exception:
+            # The ID only (NF-03). Counted as failed, so the run ends with exit code 1.
+            log.exception("Re-sweep could not read email %s from the document store", old.id)
+            seen.add(old.graph_message_id)
+            yield Found(InboxMessage(old.graph_message_id, None, None), DOCUMENT_STORE, None, True)
+            continue
         parsed = message_from_bytes(raw)
         received: datetime | None = None
         if parsed.get("Date"):
@@ -371,6 +421,8 @@ def take_in(
     result: ResweepResult,
 ) -> None:
     """One email of the window, as far as the normal steps go without anything outward."""
+    if found.unreadable:
+        raise RuntimeError(f"email {found.message.id} is not in the document store")
     record, new = see(engine, found.message, RESWEEP_ACTOR)
     if not new:
         result.already_known += 1
@@ -422,6 +474,68 @@ def take_in(
             result.findings[finding] = result.findings.get(finding, 0) + 1
 
 
+def _open_once(db: Connection, detail: str, facts: dict[str, Any], **target: int) -> bool:
+    """Open ``restored_lost_window`` on one record unless one is open already."""
+    column, value = next(iter(target.items()))
+    already = db.execute(
+        text(
+            f"select 1 from exception_item where {column} = :id"  # noqa: S608  fixed names
+            " and reason::text = 'restored_lost_window' and resolved_at is null"
+        ),
+        {"id": value},
+    ).first()
+    if already is not None:
+        return False
+    open_exception(db, ExceptionReason.RESTORED_LOST_WINDOW, detail, facts=facts, **target)
+    return True
+
+
+def flag_records_in_restore(engine: Engine, history: History, result: ResweepResult) -> None:
+    """Every case and bank statement that is in the restored database and that the brought
+    back history names with an outward step goes to the exception queue (#117 AC 4 and 5).
+    The restored database still shows it as it was at the backup, so after the restart ARGUS
+    would do the step again: a new approval request, a new payment run, a new Wise batch
+    group. A payment run's step counts for each case of the run, from the history and from
+    the database. A closed case does nothing again and is left as it is."""
+    case_steps = {c: set(k) for c, k in history.case_outward.items()}
+    with engine.connect() as connection:
+        for run_id, kinds in history.run_outward.items():
+            cases = set(history.run_cases.get(run_id, ()))
+            cases |= set(
+                connection.execute(
+                    text("select case_id from payment_run_item where run_id = :run"),
+                    {"run": run_id},
+                ).scalars()
+            )
+            for case_id in cases:
+                case_steps.setdefault(case_id, set()).update(kinds)
+        open_cases: set[int] = set(
+            connection.execute(
+                text("select id from invoice_case where id = any(:ids) and status <> 'closed'"),
+                {"ids": list(case_steps)},
+            ).scalars()
+        )
+        statements: set[int] = set(
+            connection.execute(
+                text("select id from bank_statement where id = any(:ids)"),
+                {"ids": list(history.statement_outward)},
+            ).scalars()
+        )
+    targets: list[tuple[str, int, set[str], str]] = [
+        ("case_id", c, case_steps[c], "case") for c in sorted(open_cases)
+    ] + [
+        ("statement_id", s, history.statement_outward[s], "bank statement")
+        for s in sorted(statements)
+    ]
+    for column, record_id, kinds, what in targets:
+        steps = sorted(kinds)
+        facts = {"findings": ["outward_in_restore"], "outward": steps}
+        detail = IN_RESTORE_DETAIL.format(what=what, steps=", ".join(steps))
+        with unit_of_work(engine, RESWEEP_ACTOR) as db:
+            if _open_once(db, detail, facts, **{column: record_id}):
+                result.in_restore_flagged += 1
+
+
 def resweep(
     engine: Engine,
     graph: GraphClient,
@@ -444,7 +558,7 @@ def resweep(
             raise ResweepRefused("a sweep is running: stop ARGUS before the re-sweep")
         with engine.connect() as connection:
             history = load_history(connection)
-        result = ResweepResult()
+        result = ResweepResult(unseen_from=history.newest_copied_at, unseen_to=end)
         for found in find_emails(graph, documents, history, start, end):
             result.listed += 1
             try:
@@ -453,6 +567,11 @@ def resweep(
                 # The ID only: no sender, subject or content in the log (NF-03).
                 log.exception("Re-sweep failed on email %s, a second run retries", found.message.id)
                 result.failed += 1
+        try:
+            flag_records_in_restore(engine, history, result)
+        except Exception:
+            log.exception("Re-sweep could not flag the records in the restore, a run retries")
+            result.failed += 1
         return result
 
 

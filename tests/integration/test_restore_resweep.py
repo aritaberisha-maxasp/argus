@@ -26,8 +26,8 @@ from sqlalchemy import Engine, create_engine, make_url, text
 from argus.audit.copies import MemoryCopyStore, decode
 from argus.audit.nightly import snapshot, write_copy
 from argus.audit.restore import restore_events
-from argus.cases.model import Actor
-from argus.cases.store import CaseRuleBroken, unit_of_work
+from argus.cases.model import Actor, CaseKind, CaseStatus
+from argus.cases.store import CaseRuleBroken, create_case, get_case, unit_of_work
 from argus.documents.store import MemoryDocumentStore
 from argus.intake.email_text import EmailReader
 from argus.intake.graph import GraphClient
@@ -101,6 +101,7 @@ class Loss:
     fake: FastAPI
     documents: MemoryDocumentStore
     copies: MemoryCopyStore
+    case_in_backup: int | None = None
 
     def app(self) -> Engine:
         return create_engine(self.url, connect_args={"options": "-c role=argus_app"})
@@ -120,10 +121,16 @@ def _drop(owner: Engine, name: str) -> None:
 
 
 @pytest.fixture
-def loss(owner: Engine, database_url: str, tmp_path: Path) -> Iterator[Loss]:
+def loss(
+    owner: Engine, database_url: str, tmp_path: Path, request: pytest.FixtureRequest
+) -> Iterator[Loss]:
     """A database of its own in live mode, then its backup; then the sweep files an invoice,
     forwards a reminder and puts Other in ARGUS/Removed; the nightly copy; a late invoice
-    after it; the restore of the backup into a new database."""
+    after it; the restore of the backup into a new database.
+
+    With the parameter ``"case_in_backup"``, an invoice case is in the backup already and is
+    booked in DATEV after it, so only the brought back history knows of the booking."""
+    case_in_backup: int | None = None
     major = server_major(owner)
     source_name = f"argus_source_{uuid.uuid4().hex[:8]}_test"
     name = f"argus_resweep_{uuid.uuid4().hex[:8]}_test"
@@ -134,6 +141,9 @@ def loss(owner: Engine, database_url: str, tmp_path: Path) -> Iterator[Loss]:
     try:
         migrate(source_owner, "head")
         set_mode(source_owner, IntakeMode.LIVE)
+        if getattr(request, "param", None) == "case_in_backup":
+            with unit_of_work(source_app, Actor.system("test")) as db:
+                case_in_backup = create_case(db, CaseKind.INCOMING_INVOICE)
         dump = tmp_path / "argus.dump"
         with dump.open("wb") as out:
             subprocess.run(  # noqa: S603  the PostgreSQL tools with the test database's URL
@@ -150,6 +160,23 @@ def loss(owner: Engine, database_url: str, tmp_path: Path) -> Iterator[Loss]:
         )
         assert (result.filed, result.failed) == (3, 0)
         assert len(mailbox_of(fake).sent) == 1  # the reminder went to Benjamin
+        if case_in_backup is not None:
+            # DATEV booked it after the backup. Only the database writes this event, so the
+            # test writes it as the owner with that guard off for one statement.
+            with unit_of_work(source_owner, Actor.system("datev-booking")) as db:
+                db.execute(
+                    text("alter table audit_event disable trigger audit_datev_booking_events")
+                )
+                db.execute(
+                    text(
+                        "insert into audit_event (case_id, event_type, details)"
+                        " values (:case, 'booked_in_datev', '{}'::jsonb)"
+                    ),
+                    {"case": case_in_backup},
+                )
+                db.execute(
+                    text("alter table audit_event enable trigger audit_datev_booking_events")
+                )
 
         copies = MemoryCopyStore()
         today = berlin_date(datetime.now(UTC))
@@ -171,7 +198,7 @@ def loss(owner: Engine, database_url: str, tmp_path: Path) -> Iterator[Loss]:
                 stdin=source,
             )
         url = make_url(database_url).set(database=name).render_as_string(hide_password=False)
-        yield Loss(url, fake, documents, copies)
+        yield Loss(url, fake, documents, copies, case_in_backup)
     finally:
         source_owner.dispose()
         source_app.dispose()
@@ -440,5 +467,45 @@ def test_new_records_never_get_the_id_of_a_lost_one(loss: Loss) -> None:
             ).scalar_one()
         assert new_emails >= reserved[1]["mailbox_email"]
         assert dangling == 0
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.req("NF-01", "NF-05")
+@pytest.mark.parametrize("loss", ["case_in_backup"], indirect=True)
+def test_a_case_in_the_restore_with_an_outward_step_after_the_backup_is_flagged(
+    loss: Loss,
+) -> None:
+    """The case is in the backup, so the re-sweep takes nothing of it in again; but the
+    brought back history shows it was booked in DATEV after the backup (code review must fix
+    on PR 249). It goes to the exception queue, and a second run opens nothing more."""
+    assert loss.case_in_backup is not None
+    bring_back(loss)
+
+    result = run_resweep(loss)
+
+    assert result.failed == 0
+    assert result.in_restore_flagged == 1
+    engine = loss.app()
+    try:
+        with engine.connect() as connection:
+            rows = connection.execute(
+                text(
+                    "select facts, detail from exception_item where case_id = :case"
+                    " and reason::text = 'restored_lost_window' and resolved_at is null"
+                ),
+                {"case": loss.case_in_backup},
+            ).all()
+            assert len(rows) == 1
+            assert rows[0].facts == {
+                "findings": ["outward_in_restore"],
+                "outward": ["booked_in_datev"],
+            }
+            assert "booked_in_datev" in rows[0].detail
+            assert get_case(connection, loss.case_in_backup).status is CaseStatus.EXCEPTION
+        assert any("cannot tell what it sent" in line for line in result.lines())
+
+        again = run_resweep(loss)
+        assert (again.in_restore_flagged, again.failed) == (0, 0)
     finally:
         engine.dispose()
