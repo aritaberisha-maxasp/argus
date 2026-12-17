@@ -15,14 +15,18 @@ invoice then stayed Paid for good. Now:
   ``bounced_back`` or ``funds_refunded``. Nothing comes after those. The status is logged on the
   trail of every case of the transfer with the Wise transfer ID, the old and the new status
   (0035); the earlier events, the Paid one included, stay as they are.
-- **Leaving Paid.** ``case_bounce_guard`` lets a case leave Paid only through the payment job,
-  only when the transfer that paid it (its open item's run, a live transfer, a sent status) has
-  a bounce or refund recorded after sent. An invoice goes to the exception queue, and only with
-  an open ``payment_failed``; a credit note goes straight back to Booked (a new transition), so
-  it is offset again in the next run. A person, intake or any other job is refused. A bounced
-  case never goes back to Paid from the exception queue; its way out is Booked, the exit 0002
-  already lists (``payment_failed``, paid, booked). Booked marks its run item out, as for a
-  failed payment before sent (``payment_run_back_to_pool`` now fires on Paid too).
+- **Leaving Paid.** ``case_bounce_guard`` lets a case paid through a payment run leave Paid
+  only through the payment job, only when the transfer that paid it (its open item's run, a
+  live transfer, a sent status) has a bounce or refund recorded after sent. An invoice goes to
+  the exception queue, and only with an open ``payment_failed``; a credit note goes straight
+  back to Booked (a new transition), so it is offset again in the next run. A person, intake
+  or any other job is refused. A bounced case never goes back to Paid from the exception
+  queue; its way out is Booked, the exit 0002 already lists (``payment_failed``, paid, booked).
+  Booked marks its run item out, as for a failed payment before sent
+  (``payment_run_back_to_pool`` now fires on Paid too). The rule covers the cases a Wise
+  transfer paid, the same scope as ``case_paid_guard`` (0035): a case with an open run item.
+  Nothing else in ARGUS marks a case Paid yet; the bank booking stories (#57 to #60) bring
+  their own rule for direct debits and outgoing invoices.
 - **Held after the hand over, then sent anyway.** A case whose transfer Wise has sent never goes
   back to the pool from the exception queue (for example "Removed in Wise, back to the pool"),
   because the vendor already got the money, unless it came back later (a bounce after sent).
@@ -32,9 +36,9 @@ A case that left the run before the bounce (removed in Wise, back in the pool, m
 run) is not touched: its open item is in another run, so the bounce of the old transfer says
 nothing about it (same rule as the late status fix of PR 238).
 
-Every statement can run twice. A downgrade keeps everything once a bounce after sent was
-recorded or a credit note went from Paid back to Booked, because both are part of the audit
-trail (NF-01).
+Every statement can run twice. A downgrade drops the read notes, and keeps the rest once a
+bounce after sent was recorded or a credit note went from Paid back to Booked, because both are
+part of the audit trail (NF-01).
 
 Revision ID: 0039
 Revises: 0036
@@ -160,7 +164,9 @@ begin
   if new.status is not distinct from old.status then
     return new;
   end if;
-  if old.status = 'paid' then
+  if old.status = 'paid'
+     and exists (select 1 from payment_run_item where case_id = old.id and removed_at is null)
+  then
     perform payment_job_only('a move out of Paid');
     paying := case_paying_wise_payment(old.id);
     if paying is null or not wise_transfer_bounced(paying) then
@@ -204,16 +210,21 @@ create trigger payment_run_back_to_pool after update on invoice_case
 """
 
 DOWNGRADE = r"""
+-- The reads are a note for the job, not the audit trail: they always go.
+drop table if exists wise_transfer_read;
+drop function if exists wise_transfer_read_guard();
+
 -- A bounce after sent and a credit note that left Paid are part of the audit trail (NF-01):
--- once one exists, everything stays.
+-- once one exists, the rules stay.
 do $$ begin
   if exists (select 1 from wise_transfer_status s
              where s.status in ('bounced_back', 'funds_refunded')
                and exists (select 1 from wise_transfer_status o
                            where o.wise_payment_id = s.wise_payment_id
                              and o.status = 'outgoing_payment_sent' and o.id < s.id))
-     or exists (select 1 from audit_event
-                where event_type = 'status_changed' and from_status = 'paid') then
+     or exists (select 1 from audit_event e join invoice_case c on c.id = e.case_id
+                where e.event_type = 'status_changed' and e.from_status = 'paid'
+                  and e.to_status = 'booked' and c.kind = 'incoming_credit_note') then
     raise notice 'a bounce after sent is recorded; the rules of 0039 stay (NF-01)';
     return;
   end if;
@@ -223,8 +234,6 @@ do $$ begin
     execute function payment_run_back_to_pool();
   drop trigger case_bounce_guard on invoice_case;
   drop function case_bounce_guard();
-  drop table wise_transfer_read;
-  drop function wise_transfer_read_guard();
   -- The rule of 0035.
   create or replace function wise_transfer_status_guard() returns trigger language plpgsql
   set search_path = pg_catalog, public, pg_temp as $f$
