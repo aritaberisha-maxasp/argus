@@ -6,11 +6,13 @@ Everything the team cannot do without Arita, in one place. Agents merge PRs that
 
 A runbook update only changes facts on this page, not rules. So the merge thread may merge its own update to this page once CI is green, without a review thread. Any change to a rule still goes through review.
 
-Last updated: 14 Dec 2026, after merging PRs 232 and 234 to 238 (all six that were waiting).
+Last updated: 17 Dec 2026, after merging PRs 250 and 251 (#242, bounce after sent and failed payment notes).
 
 ## 1. Questions that hold a PR
 
-None right now. When a PR passed every check but waits for an answer from Arita, it is listed here with the question and the default.
+When a PR passed every check but waits for an answer from Arita, it is listed here with the question and the default.
+
+- **PR 249 ([#117](https://github.com/aritaberisha-maxasp/argus/issues/117), take in the lost window again after a restore).** [The question](https://github.com/aritaberisha-maxasp/argus/issues/117) is what ARGUS does with cases from the hours after the newest nightly copy. Default (option 1, built): ARGUS prints that stretch and the person doing the restore checks Outlook sent items, DATEV and Wise for it by hand. Option 2: also put every open case from that stretch in the exception queue. Reply on #117 with 1 or 2. Without an answer the team keeps option 1, but PR 249 does not merge while the question is open.
 
 Answered on 14 Dec 2026, defaults kept: no wait before the Wise hand over (PR 237, #50); bounce after sent goes to a follow up story (PR 238, #51); VAT on invoices in another currency is booked at the Wise rate (PR 234, #44).
 
@@ -20,7 +22,7 @@ Answered on 14 Dec 2026, defaults kept: no wait before the Wise hand over (PR 23
 
 ## 3. Steps after a merge
 
-- **Demo mailbox is empty again.** Each merge on 14 Dec deployed, and every deploy empties it. Before the next demo, reset and seed it as in section 6.
+- **Demo mailbox is empty again.** Each merge deploys (last on 17 Dec, PRs 250 and 251), and every deploy empties it. Before the next demo, reset and seed it as in section 6.
 - **Wise sandbox run (PR 237, PR 238).** Once `WISE_SANDBOX_TOKEN` and `WISE_SANDBOX_PROFILE_ID` are set (section 4), ask the coordinator for a thread to run `pytest tests/integration/test_wise_paid.py -k sandbox` and the AC-4 sandbox test, and post the results on PRs 237 and 238.
 - **Payment run summary (PR 236).** Confirm `ARGUS_REMINDER_FORWARD_TO` is set in Azure (section 4).
 
