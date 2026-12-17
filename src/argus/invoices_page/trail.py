@@ -126,6 +126,7 @@ REFUSAL_TEXT = {
 
 OUTCOME_TEXT: dict[Outcome, str] = {
     Outcome.FIXED_IN_DATEV: "fixed in DATEV",
+    Outcome.SENT_BACK_FOR_APPROVAL: "sent back for approval",
     Outcome.DATA_CORRECTED: "data corrected",
     Outcome.RETRIED: "tried again",
     Outcome.CONFIRMED_DUPLICATE: "confirmed as a duplicate",

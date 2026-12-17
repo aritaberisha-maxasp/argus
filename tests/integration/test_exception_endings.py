@@ -47,7 +47,14 @@ COMMENT = "Rang Erika Mustermann, the number is right"  # made up, stays out of 
 # Every ending that does not close the case lets it carry on toward payment (compliance review
 # of PR 199): the case goes back where it came from whatever the word.
 CLOSING = {Outcome.REJECTED, Outcome.CONFIRMED_DUPLICATE}
-CARRY_ON = [o for o in Outcome if o not in CLOSING and o is not Outcome.NOT_A_DUPLICATE]
+# Sent back for approval is its own ending for two booking problems only, with its own rules
+# and tests (#229, tests/integration/test_send_back_for_approval.py), so a failed check cannot
+# carry on with it.
+CARRY_ON = [
+    o
+    for o in Outcome
+    if o not in CLOSING and o not in (Outcome.NOT_A_DUPLICATE, Outcome.SENT_BACK_FOR_APPROVAL)
+]
 
 _counter = itertools.count(1)
 
