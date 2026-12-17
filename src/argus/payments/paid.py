@@ -24,16 +24,24 @@ the vendor may be paid twice: the run goes to the exception queue
 (``payment_handover_failed``, problem ``sent_after_leaving_run``) so Benjamin checks the later
 run before he funds it (review of PR 238).
 
-Once Wise reports sent or failed, ARGUS stops reading that transfer. In shadow mode, or without
-Wise, nothing is read. A case that is not In payment run any more (for example held after the
-hand over and waiting in the exception queue, #47) is left alone; its trail still shows the
-status. Logs hold IDs and counts only (NF-03).
+Once Wise reports failed, ARGUS stops reading that transfer. After sent it reads the transfer
+once a day for 30 calendar days more, because the vendor's bank can still send the money back
+(#242). A bounce or refund after sent takes the Paid status back: each invoice of the transfer
+still in its run goes from Paid to the exception queue as ``payment_failed`` with a sentence
+that the money came back, each credit note from Paid back to Booked. The trail keeps the paid
+event; the bounce is a new one. A case that left the run before is not touched. Any other status
+after sent is logged and not recorded. In shadow mode, or without Wise, nothing is read.
+
+A case that is not In payment run any more (for example held after the hand over and waiting in
+the exception queue, #47) is left alone; its trail still shows the status. Logs hold IDs and
+counts only (NF-03).
 """
 
 import logging
 from collections.abc import Collection
 from dataclasses import dataclass
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from typing import Any
 
 from sqlalchemy import Connection, Engine, text
@@ -49,6 +57,11 @@ log = logging.getLogger("argus.payments.paid")
 
 SENT = "outgoing_payment_sent"
 FAILED = frozenset({"cancelled", "funds_refunded", "bounced_back"})
+# What Wise can still report after sent: the money came back (#242, migration 0039).
+BOUNCED = frozenset({"bounced_back", "funds_refunded"})
+# How long and how often ARGUS reads a transfer after sent (PO defaults on #242).
+READ_SENT_FOR = timedelta(days=30)
+READ_SENT_EVERY = timedelta(days=1)
 WAITING = frozenset(
     {
         "incoming_payment_waiting",
@@ -80,6 +93,22 @@ FAILED_TEXT = {
 }
 
 
+BOUNCED_TEXT = {
+    "bounced_back": "the vendor's bank sent the money back",
+    "funds_refunded": "Wise refunded the money to Max ASP's balance",
+}
+
+
+def bounced_text(status: str, wise_transfer_id: int, planned_on: date) -> str:
+    return (
+        f"Wise first reported the transfer for this invoice (Wise transfer {wise_transfer_id},"
+        f" payment run planned {planned_on:%d.%m.%Y}) as sent, but then {BOUNCED_TEXT[status]}."
+        " So the vendor was not paid after all, and the invoice is no longer Paid. Check why in"
+        " Wise. Then put the invoice back in the pool, and the next payment run pays it. To keep"
+        " it from being paid, hold it once it is back in the pool."
+    )
+
+
 def failed_text(status: str, wise_transfer_id: int, planned_on: date) -> str:
     return (
         f"Wise reports that the transfer for this invoice (Wise transfer {wise_transfer_id},"
@@ -97,31 +126,54 @@ class PaidPass:
     failed_cases: int = 0  # invoices to the exception queue, credit notes back to the pool
     unknown: int = 0  # transfers with a status ARGUS does not know
     left_run: int = 0  # cases Wise paid after they had left the run
+    bounced: int = 0  # cases whose Paid status the bounce took back
+    ignored: int = 0  # transfers with a status after sent that is not a bounce
     failed: int = 0  # transfers ARGUS could not read or record
 
 
-# Transfers handed over whose last word from Wise is still to come.
+# Transfers handed over whose last word from Wise is still to come, and sent transfers that
+# may still bounce: read once a day for 30 days after sent (#242).
 _OPEN = """
     select w.id, w.wise_transfer_id, w.run_id, r.planned_on,
            wise_transfer_last_status(w.id) as last_status
     from wise_payment w
     join payment_run r on r.id = w.run_id
+    left join lateral (
+      select s.seen_at from wise_transfer_status s
+      where s.wise_payment_id = w.id and s.status = 'outgoing_payment_sent'
+    ) sent on true
+    left join wise_transfer_read rd on rd.wise_payment_id = w.id
     where r.handed_over_at is not null and w.wise_transfer_id is not null
-      and not wise_transfer_final(w.id)
+      and (not wise_transfer_final(w.id)
+           or (wise_transfer_last_status(w.id) = 'outgoing_payment_sent'
+               and sent.seen_at > :now - :read_for
+               and greatest(sent.seen_at, rd.read_at) <= :now - :read_every))
     order by w.id
 """
 
 
 def track_transfers(
-    engine: Engine, wise: WiseClient | None, *, runs: Collection[int] | None = None
+    engine: Engine,
+    wise: WiseClient | None,
+    *,
+    runs: Collection[int] | None = None,
+    now: datetime | None = None,
 ) -> PaidPass:
     """One pass over every open transfer. ``runs`` limits it to these run IDs (tests share one
-    database)."""
+    database); ``now`` is for tests of the daily reads after sent."""
     result = PaidPass()
     if wise is None or not is_live(engine):
         return result
+    moment = now or datetime.now(UTC)
     with engine.connect() as connection:
-        open_ = [r for r in connection.execute(text(_OPEN)) if runs is None or r.run_id in runs]
+        open_ = [
+            r
+            for r in connection.execute(
+                text(_OPEN),
+                {"now": moment, "read_for": READ_SENT_FOR, "read_every": READ_SENT_EVERY},
+            )
+            if runs is None or r.run_id in runs
+        ]
     for payment in open_:
         try:
             status = str(wise.get_transfer(payment.wise_transfer_id).get("status") or "")
@@ -133,11 +185,25 @@ def track_transfers(
             result.failed += 1
             continue
         result.read += 1
-        if not status or status == payment.last_status:
+        after_sent = payment.last_status == SENT
+        if after_sent and status not in BOUNCED:
+            # No bounce: only note the read, so the next one waits a day. Another status after
+            # sent is not something Wise should report; it is logged, never guessed.
+            if status and status != SENT:
+                log.warning(
+                    "Wise reports a status after sent for transfer %s that is not a bounce;"
+                    " it is not recorded",
+                    payment.wise_transfer_id,
+                )
+                result.ignored += 1
+            step = _read
+        elif status and status != payment.last_status:
+            step = partial(_record, status=status, result=result)
+        else:
             continue
         try:
             with unit_of_work(engine, RUN_ACTOR) as db:
-                _record(db, payment, status, result)
+                step(db, payment)
         except Exception:
             log.exception(
                 "The status of Wise transfer %s could not be recorded, the next sweep tries again",
@@ -147,7 +213,18 @@ def track_transfers(
     return result
 
 
-def _record(db: Connection, payment: Any, status: str, result: PaidPass) -> None:
+def _read(db: Connection, payment: Any) -> None:
+    """A read of a sent transfer without news (#242). The database sets the time."""
+    db.execute(
+        text(
+            "insert into wise_transfer_read (wise_payment_id) values (:p)"
+            " on conflict (wise_payment_id) do update set read_at = default"
+        ),
+        {"p": payment.id},
+    )
+
+
+def _record(db: Connection, payment: Any, *, status: str, result: PaidPass) -> None:
     db.execute(text(LOCK))
     # The status row first: the database refuses a second one for the same status, and Paid
     # needs it.
@@ -181,6 +258,9 @@ def _record(db: Connection, payment: Any, status: str, result: PaidPass) -> None
         ),
         {"p": payment.id},
     ).all()
+    if payment.last_status == SENT:
+        _bounced(db, payment, status, [r for r in rows if r.in_run], result)
+        return
     left = [r for r in rows if not r.in_run]
     if kind == "sent" and left:
         _sent_after_leaving(db, payment, left)
@@ -207,6 +287,34 @@ def _record(db: Connection, payment: Any, status: str, result: PaidPass) -> None
                 },
             )
             result.failed_cases += 1
+
+
+def _bounced(db: Connection, payment: Any, status: str, rows: list[Any], result: PaidPass) -> None:
+    """The money came back after Wise said sent (#242). Only cases still Paid in this
+    transfer's run go back; the database allows that only now and only for this job (0039)."""
+    paid = [r for r in rows if r.status == CaseStatus.PAID.value]
+    for case in paid:
+        if case.kind == CaseKind.INCOMING_CREDIT_NOTE.value:
+            move_case(db, case.id, expected=CaseStatus.PAID, to=CaseStatus.BOOKED)
+        else:
+            open_exception(
+                db,
+                ExceptionReason.PAYMENT_FAILED,
+                bounced_text(status, payment.wise_transfer_id, payment.planned_on),
+                case_id=case.id,
+                facts={
+                    "run_id": payment.run_id,
+                    "wise_transfer_id": payment.wise_transfer_id,
+                    "wise_status": status,
+                    "after_sent": True,
+                },
+            )
+    result.bounced += len(paid)
+    log.warning(
+        "Wise transfer %s came back after it was sent; %s cases are no longer paid",
+        payment.wise_transfer_id,
+        len(paid),
+    )
 
 
 def sent_after_leaving_text(wise_transfer_id: int, planned_on: date, numbers: list[str]) -> str:

@@ -165,9 +165,11 @@ def test_a_sent_transfer_marks_its_invoice_and_credit_note_paid(
         assert moved == "payment-run"
 
 
-def test_after_sent_argus_stops_reading_the_transfer(
+def test_after_sent_argus_does_not_read_the_transfer_again_the_same_day(
     app: Engine, vendor: str, standin: FastAPI
 ) -> None:
+    """After sent ARGUS reads once a day for 30 days, for a bounce (#242,
+    tests/integration/test_bounce_after_sent.py), not on every sweep."""
     built, invoice, _, wise_id = handed_over(app, vendor, standin)
     wise_says(standin, wise_id, SENT)
     track(app, standin, built)
