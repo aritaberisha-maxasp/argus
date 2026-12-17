@@ -24,7 +24,7 @@ from typing import Any
 from sqlalchemy import Connection, Engine, text
 
 from argus.audit.copies import (
-    EVENT_COLUMNS,
+    EVENT_SELECT,
     GENESIS_HASH,
     AuditCopy,
     AzureCopyStore,
@@ -52,7 +52,6 @@ ACTOR = Actor.system("audit-copy")
 # The name in the job's outcome line, ``argus-job ok audit-copy`` or ``argus-job failed
 # audit-copy``, which the Azure alerts watch (#103, infra/modules/alerts.bicep).
 JOB = "audit-copy"
-_COLUMNS = ", ".join(EVENT_COLUMNS)
 
 
 class CopyRefused(Exception):
@@ -123,7 +122,7 @@ def snapshot(engine: Engine) -> Iterator[Connection]:
 def _events(connection: Connection, first_seq: int, last_seq: int | None) -> list[dict[str, Any]]:
     rows = connection.execute(
         text(
-            f"select {_COLUMNS} from audit_event"  # noqa: S608 (fixed column list)
+            f"select {EVENT_SELECT} from audit_event"  # noqa: S608 (fixed column list)
             " where chain_seq >= :first and (cast(:last as bigint) is null or chain_seq <= :last)"
             " order by chain_seq"
         ),
