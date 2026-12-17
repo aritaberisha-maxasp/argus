@@ -15,7 +15,7 @@ import pytest
 from fastapi import FastAPI
 from sqlalchemy import Engine, text
 
-from argus.cases.model import Actor, CaseKind, ExceptionReason, Outcome
+from argus.cases.model import Actor, ExceptionReason, Outcome
 from argus.cases.model import CaseStatus as S
 from argus.cases.store import (
     CaseRuleBroken,
@@ -27,10 +27,10 @@ from argus.cases.store import (
 from argus.intake.mode import IntakeMode
 from argus.invoices_page.resolve import (
     BACK_TO_POOL_AFTER_FAILED,
+    REJECT_FAILED_PAYMENT,
     REMOVED_IN_WISE,
     SENT_ANYWAY,
     BadResolution,
-    choices_for,
     open_case_exception,
     resolve_from_page,
 )
@@ -216,10 +216,10 @@ def test_a_bounce_after_sent_takes_the_paid_status_back(
     }
     # The same choices as any failed payment.
     with app.connect() as db:
-        assert open_case_exception(db, exception.id).choices == (BACK_TO_POOL_AFTER_FAILED,)
-    assert choices_for(ExceptionReason.PAYMENT_FAILED, CaseKind.INCOMING_INVOICE, S.PAID, 0) == (
-        BACK_TO_POOL_AFTER_FAILED,
-    )
+        assert open_case_exception(db, exception.id).choices == (
+            BACK_TO_POOL_AFTER_FAILED,
+            REJECT_FAILED_PAYMENT,
+        )
     # The credit note is back in the pool, out of the run, to be offset next time.
     assert status_of(app, credit) is S.BOOKED
     assert open_item(app, credit) is None

@@ -325,6 +325,7 @@ REMOVED_TEXT = {
         "the vendor's credit notes are not smaller than its invoices, so nothing was paid;"
         " back in the pool"
     ),
+    "rejected": "rejected after its payment failed, out of the run",
 }
 
 
