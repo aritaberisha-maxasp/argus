@@ -211,12 +211,26 @@ Pointing ARGUS at another server is not automated. The templates name the server
 
    It writes nothing and exits with 1 when the copies do not continue the restored chain (it names the chain number), when the database has events written after the old database stopped that are not in the copies (ARGUS ran on the restored database before this step), or when you are not the owner (`argus_app` can never run it). After A the restore is often newer than the newest copy, because the copies run at night: then it says there is nothing to bring back, still prints the lost window and exits with 0. Otherwise it writes the copied events back with their original chain number, time, content and hashes, and one event of its own, `audit_events_restored`, that names the copy files, the chain numbers and you. All in one transaction: either everything or nothing.
 5. Run `tools/restore_check.py --audit-copy ...` again. It must now count 0 events "newer than the backup".
-6. Put the output of both commands into the restore record. The command prints only counts, chain numbers, times, hashes and file names. Its "lost window" line is the time whose cases, emails and documents the restore lost: that is what the sweep after a restore (#117) takes in again. Its "no copy at all" line is the part after the newest nightly copy, where even the audit history is gone; say so in the record.
-7. Only then start ARGUS again. The nightly audit check (#83) then finds nothing missing or changed for the brought back range.
+6. Put the output of both commands into the restore record. The command prints only counts, chain numbers, times, hashes and file names. Its "lost window" line is the time whose cases, emails and documents the restore lost. Its "no copy at all" line is the part after the newest nightly copy, where even the audit history is gone; say so in the record. When it brought events back, it also reserved the IDs of the lost records ("IDs of lost records reserved"), so a new case never gets the ID, and so the trail, of a lost one.
+7. Take in the emails of the lost window again, with ARGUS still stopped. Run it like the sweep job, with the same settings (the job's environment, as argus_app), and give the window of step 6:
+
+   ```
+   python -m argus.intake resweep --from <start of the lost window> --to <end of the lost window>
+   ```
+
+   It finds every email received in the window in the Inbox and in every ARGUS folder, and every email the brought back history knows that is no longer in the mailbox, from the document store. It records, stores and sorts each one again and opens its cases, but forwards, sends, moves and deletes nothing. A case (or an email without a case) goes to the exception queue as "Taken in again after a database restore" when its history shows something that already went outside ARGUS (a forwarded reminder, an approval request, a DATEV booking, a Wise step), when it has no history, or when ARGUS sorts it differently now. Cases and bank statements that are still in the restored database are checked too: when the brought back history shows that ARGUS did something outside ARGUS with them after the backup (an approval request, a DATEV booking, a payment run step in Wise, a stop or bank notice email), they go to the exception queue the same way, because the database still shows them as they were at the backup. Someone checks those in the exception queue before they carry on. It prints counts only; put them into the restore record. Run it again if it says some failed: emails and records it already took in or flagged are skipped.
+
+   Its line "not in any copy: from ... to ..." is the stretch after the newest nightly copy. For that stretch ARGUS cannot tell what it sent or did, even for cases whose earlier history is there. Before you go on, check that stretch by hand and write what you found into the restore record:
+   - Outlook, sent items of the accounts mailbox: approval requests, reminders and escalations, forwarded reminders, payment run summaries, stop and bank notices.
+   - DATEV: bookings made in that time.
+   - Wise: batch groups, recipients and transfers created in that time.
+
+   Write every case you find there into the restore record and make sure ARGUS does not do that step again once it runs, for example by taking the case out of the next payment run before it goes to Wise.
+8. Only then start ARGUS again. The nightly audit check (#83) then finds nothing missing or changed for the brought back range. The sweep routes and files the emails of the window that are still in the Inbox, and forwards no reminder that waits for a person. Emails taken in from an ARGUS folder or the document store stay where they are.
 
 ## Restore record
 
-Write every restore here: the date, which backup, who, when the old database stopped, the output of `tools/restore_check.py` before and after, and, when the restore lost events, the output of `python -m argus.audit restore-events` (both the dry run and the real run).
+Write every restore here: the date, which backup, who, when the old database stopped, the output of `tools/restore_check.py` before and after, and, when the restore lost events, the output of `python -m argus.audit restore-events` (both the dry run and the real run) and of `python -m argus.intake resweep`, and what you found in Outlook, DATEV and Wise for the stretch after the newest copy.
 
 ### 6 Nov 2026: rehearsal without Azure (#82)
 

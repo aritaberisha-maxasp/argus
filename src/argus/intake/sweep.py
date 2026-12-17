@@ -224,9 +224,11 @@ def sweep_lock(engine: Engine) -> Iterator[bool]:
                 )
 
 
-def see(engine: Engine, message: InboxMessage) -> tuple[EmailRecord, bool]:
+def see(
+    engine: Engine, message: InboxMessage, actor: Actor = SWEEP_ACTOR
+) -> tuple[EmailRecord, bool]:
     """Step seen: make sure the email has its record. Returns it and whether it is new."""
-    with unit_of_work(engine, SWEEP_ACTOR) as db:
+    with unit_of_work(engine, actor) as db:
         return see_email(db, message)
 
 
@@ -235,9 +237,23 @@ def store(engine: Engine, graph: GraphClient, archive: EmailArchive, record: Ema
     both in one short unit of work. Returns False when there was nothing to do."""
     if record.step is not EmailStep.SEEN:
         return False
-    raw = graph.get_raw(record.graph_message_id)
+    return store_raw(engine, archive, record, graph.get_raw(record.graph_message_id))
+
+
+def store_raw(
+    engine: Engine,
+    archive: EmailArchive,
+    record: EmailRecord,
+    raw: bytes,
+    actor: Actor = SWEEP_ACTOR,
+) -> bool:
+    """Put the raw email in the document store and record it, as :func:`store` does once it
+    has read the email. The store is content addressed, so an email it holds already gets no
+    second copy, only its record and links (#117)."""
+    if record.step is not EmailStep.SEEN:
+        return False
     stored = archive.store(raw)
-    with unit_of_work(engine, SWEEP_ACTOR) as db:
+    with unit_of_work(engine, actor) as db:
         if not mark_stored(db, record.id, stored.raw.sha256, stored.raw.location):
             return False  # another worker recorded it first; nothing to undo
         archive.record(db, record.id, stored)
@@ -262,7 +278,9 @@ def decide(sorting: Sorting, raw: bytes) -> tuple[SortingDecision, EmailInvoices
     return decision, invoices
 
 
-def classify(engine: Engine, sorting: Sorting, record: EmailRecord) -> SortingDecision | None:
+def classify(
+    engine: Engine, sorting: Sorting, record: EmailRecord, actor: Actor = SWEEP_ACTOR
+) -> SortingDecision | None:
     """Step classified: sort the stored copy, then record the decision in one short unit of
     work. Returns None when the email is not at step stored or another worker recorded it
     first. Raises when the model or the reader cannot be reached; nothing is recorded then.
@@ -270,7 +288,7 @@ def classify(engine: Engine, sorting: Sorting, record: EmailRecord) -> SortingDe
     if record.step is not EmailStep.STORED or record.raw_sha256 is None:
         return None
     decision, invoices = decide(sorting, sorting.documents.get(record.raw_sha256))
-    with unit_of_work(engine, SWEEP_ACTOR) as db:
+    with unit_of_work(engine, actor) as db:
         if not mark_classified(db, record.id, decision):
             return None
         if invoices is not None:
@@ -342,6 +360,13 @@ def route(engine: Engine, sorting: Sorting, record: EmailRecord) -> bool:
         raise RuntimeError(f"email record {record.id} is classified without a decision")
     decision = SortingDecision.from_audit_details(details)
     if decision.route is Route.FORWARD_REMINDER:
+        if waits_after_restore(engine, record.id):
+            # From the lost window of a restore, and maybe forwarded before it: a person
+            # checks first (#117). The database refuses the forward too.
+            log.info(
+                "Email record %s not forwarded, it waits for a person after a restore", record.id
+            )
+            return False
         if not is_live(engine):
             log.info("Email record %s not forwarded, ARGUS runs in shadow mode", record.id)
             return False
@@ -359,6 +384,19 @@ def route(engine: Engine, sorting: Sorting, record: EmailRecord) -> bool:
     if routed:
         log.info("Email record %s routed: %s", record.id, decision.route)
     return routed
+
+
+def waits_after_restore(engine: Engine, email_id: int) -> bool:
+    """Whether the email has an open ``restored_lost_window`` exception (#117)."""
+    with engine.connect() as connection:
+        found: bool = connection.execute(
+            text(
+                "select exists (select 1 from exception_item where email_id = :id"
+                " and reason = :reason and resolved_at is null)"
+            ),
+            {"id": email_id, "reason": ExceptionReason.RESTORED_LOST_WINDOW.value},
+        ).scalar_one()
+    return found
 
 
 def _step_of(engine: Engine, record: EmailRecord) -> EmailStep | None:

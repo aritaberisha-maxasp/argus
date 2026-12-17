@@ -22,7 +22,7 @@ import re
 import time
 from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from enum import StrEnum
 from typing import Any, Protocol
 from urllib.parse import quote, unquote, urlsplit
@@ -174,12 +174,19 @@ class GraphCall(StrEnum):
     # An approval request to the one person stored on it (#191); checked by
     # approval_body_problem. Only the client built for approval requests has it.
     SEND_APPROVAL_REQUEST = "send an approval request"
+    # The emails of one ARGUS folder, by received time, after a database restore (#117). Only
+    # folders under ARGUS/ that the client found itself, and only the re-sweep job has it.
+    LIST_ARGUS_FOLDER = "list an ARGUS folder"
 
 
-# Every call ARGUS makes, except the approval request: a client built without its own list gets
-# this one; every job passes its own (#168). The approval request goes out only through a client
-# built for it alone, so no other job can send one (#191).
-ALL_CALLS: frozenset[GraphCall] = frozenset(GraphCall) - {GraphCall.SEND_APPROVAL_REQUEST}
+# Every call ARGUS makes, except the approval request and the listing of ARGUS folders: a client
+# built without its own list gets this one; every job passes its own (#168). The approval request
+# goes out only through a client built for it alone, so no other job can send one (#191). Only
+# the re-sweep after a restore lists ARGUS folders (#117).
+ALL_CALLS: frozenset[GraphCall] = frozenset(GraphCall) - {
+    GraphCall.SEND_APPROVAL_REQUEST,
+    GraphCall.LIST_ARGUS_FOLDER,
+}
 
 
 def allowed_paths(
@@ -642,16 +649,21 @@ class _GuardedTransport(httpx.BaseTransport):
         )
         # The one folder whose emails may be listed: the statement folder, once found (#166).
         self.listable_folder: str | None = None
+        # The ARGUS folders the re-sweep found and may list, after a restore (#117).
+        self._list_argus_folders = GraphCall.LIST_ARGUS_FOLDER in calls
+        self.listable_argus_folders: set[str] = set()
 
     def _listing_allowed(self, method: str, path: str) -> bool:
         found = self._folder_messages.fullmatch(path)
-        return (
-            method == "GET"
-            and self._list_statement_folder
-            and found is not None
+        if method != "GET" or found is None:
+            return False
+        statement = (
+            self._list_statement_folder
             and self.listable_folder is not None
             and found["folder"] == self.listable_folder
         )
+        argus = self._list_argus_folders and found["folder"] in self.listable_argus_folders
+        return statement or argus
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         url = request.url
@@ -894,6 +906,47 @@ class GraphClient:
                     id=item["id"],
                     internet_message_id=item.get("internetMessageId"),
                     received_at=_parse_time(item.get("receivedDateTime")),
+                )
+            link = page.get("@odata.nextLink")
+            url, params = (self._next_page(link, folder_id) if link else ""), None
+
+    def list_argus_folder(self, path: str, received_from: datetime) -> Iterator[InboxMessage]:
+        """Every email in one ARGUS folder received at or after ``received_from``, oldest
+        first, following Graph's paging: IDs and received times only, like
+        :meth:`list_inbox`. Nothing when the folder does not exist. For the re-sweep after a
+        database restore only (#117): the transport refuses any folder this method did not
+        find under ARGUS/ itself."""
+        names = path.strip("/").split("/")
+        if len(names) != 2 or names[0] != "ARGUS":
+            raise GraphCallRefused("refused Graph call: only folders under ARGUS/ can be listed")
+        folder_id: str | None = None
+        for name in names:
+            folder_id = self.find_folder(folder_id, name)
+            if folder_id is None:
+                return
+        if folder_id is None:
+            return
+        _check_id(folder_id)
+        self._transport.listable_argus_folders.add(folder_id)
+        since = received_from.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        url = f"{self._user}/mailFolders/{folder_id}/messages"
+        params: dict[str, str] | None = {
+            "$select": "id,internetMessageId,receivedDateTime",
+            "$filter": f"receivedDateTime ge {since}",
+            "$orderby": "receivedDateTime asc",
+            "$top": str(PAGE_SIZE),
+        }
+        while url:
+            page = self._get(url, params).json()
+            for item in page.get("value", []):
+                received = _parse_time(item.get("receivedDateTime"))
+                # The fake Graph ignores the filter; Graph applies it. Both end up the same.
+                if received is not None and received < received_from:
+                    continue
+                yield InboxMessage(
+                    id=item["id"],
+                    internet_message_id=item.get("internetMessageId"),
+                    received_at=received,
                 )
             link = page.get("@odata.nextLink")
             url, params = (self._next_page(link, folder_id) if link else ""), None

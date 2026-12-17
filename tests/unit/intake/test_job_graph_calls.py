@@ -7,6 +7,7 @@ each job still does its whole work with its own list.
 """
 
 from collections.abc import Callable, Iterator
+from datetime import UTC, datetime
 
 import httpx
 import pytest
@@ -18,6 +19,7 @@ from argus.intake.jobs import (
     DIGEST_CALLS,
     REMINDER_FORWARD_CALLS,
     REMOVAL_CALLS,
+    RESWEEP_CALLS,
     STATEMENT_IMPORT_CALLS,
     STATEMENT_REMINDER_CALLS,
     SWEEP_CALLS,
@@ -46,6 +48,7 @@ JOBS: dict[str, frozenset[GraphCall]] = {
     "statement reminder": STATEMENT_REMINDER_CALLS,
     "mailbox page": MAILBOX_PAGE_CALLS,
     "approval requests": APPROVAL_REQUEST_CALLS,
+    "re-sweep after a restore": RESWEEP_CALLS,
 }
 
 MAIL = ApprovalMail(
@@ -61,6 +64,12 @@ MAIL = ApprovalMail(
     credit_note=False,
     link="https://argus.example/approvals/7",
 )
+
+
+def list_argus_folder(graph: GraphClient) -> object:
+    # The folder was found already; this is the listing itself (#117).
+    graph._transport.listable_argus_folders.add(FOLDER)
+    return graph._get(f"{USER}/mailFolders/{FOLDER}/messages")
 
 
 def list_statement_folder(graph: GraphClient) -> object:
@@ -87,6 +96,7 @@ CALLS: dict[GraphCall, Callable[[GraphClient], object]] = {
     GraphCall.CREATE_DIGEST: lambda g: g.create_digest("ARGUS: offene Fälle", "<p>2</p>"),
     GraphCall.SEND_DRAFT: lambda g: g._post(f"{USER}/messages/{EMAIL}/send"),
     GraphCall.SEND_APPROVAL_REQUEST: lambda g: g.send_approval_request(MAIL),
+    GraphCall.LIST_ARGUS_FOLDER: list_argus_folder,
 }
 
 
@@ -122,7 +132,13 @@ def client(calls: frozenset[GraphCall], recorder: Recorder) -> GraphClient:
 
 
 # Listing any folder in the demo takes in the Inbox and the statement folder too.
-INCLUDED = {GraphCall.LIST_ANY_FOLDER: {GraphCall.LIST_INBOX, GraphCall.LIST_STATEMENT_FOLDER}}
+INCLUDED = {
+    GraphCall.LIST_ANY_FOLDER: {
+        GraphCall.LIST_INBOX,
+        GraphCall.LIST_STATEMENT_FOLDER,
+        GraphCall.LIST_ARGUS_FOLDER,
+    }
+}
 
 
 def allowed(calls: frozenset[GraphCall]) -> set[GraphCall]:
@@ -137,8 +153,11 @@ def every_job_and_call() -> Iterator[tuple[str, GraphCall]]:
 
 def test_every_kind_of_call_is_tried() -> None:
     assert set(CALLS) == set(GraphCall)
-    # Only a client built for it alone may send an approval request (#191).
-    assert set(GraphCall) - {GraphCall.SEND_APPROVAL_REQUEST} == ALL_CALLS
+    # Only a client built for it alone may send an approval request (#191), and only the
+    # re-sweep after a restore may list ARGUS folders (#117).
+    assert set(GraphCall) - {GraphCall.SEND_APPROVAL_REQUEST, GraphCall.LIST_ARGUS_FOLDER} == (
+        ALL_CALLS
+    )
 
 
 @pytest.mark.req("NF-03", "NF-01")
@@ -277,3 +296,26 @@ def test_without_the_app_address_checked_invoices_wait() -> None:
         assert services.sorting.approvals is None
     finally:
         services.close()
+
+
+@pytest.mark.req("NF-03", "NF-01")
+def test_the_resweep_only_reads_and_lists_only_argus_folders_it_found() -> None:
+    """The re-sweep after a restore never moves, deletes, forwards or sends (#117)."""
+    assert {
+        GraphCall.LIST_INBOX,
+        GraphCall.READ_EMAIL,
+        GraphCall.FIND_FOLDERS,
+        GraphCall.LIST_ARGUS_FOLDER,
+    } == RESWEEP_CALLS
+    listing = [job for job, calls in JOBS.items() if GraphCall.LIST_ARGUS_FOLDER in calls]
+    assert listing == ["re-sweep after a restore"]
+    recorder = Recorder()
+    graph = client(RESWEEP_CALLS, recorder)
+    # A folder the client did not find under ARGUS/ itself is refused.
+    with pytest.raises(GraphCallRefused):
+        graph._get(f"{USER}/mailFolders/{FOLDER}/messages")
+    with pytest.raises(GraphCallRefused, match="only folders under ARGUS/"):
+        next(graph.list_argus_folder("Inbox", datetime(2026, 12, 1, tzinfo=UTC)))
+    with pytest.raises(GraphCallRefused, match="only folders under ARGUS/"):
+        next(graph.list_argus_folder("ARGUS/Removed/Deeper", datetime(2026, 12, 1, tzinfo=UTC)))
+    assert recorder.requests == []

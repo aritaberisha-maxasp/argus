@@ -101,6 +101,10 @@ class ExceptionReason(StrEnum):
     # it. ARGUS sends nothing again by itself: a person checks DATEV and says it is there
     # (fixed in DATEV, ARGUS looks again) or not (retried, ARGUS sends it once more) (#228).
     BOOKING_NOT_FOUND = "booking_not_found"
+    # A case or email of the lost window after a database restore, taken in again by the
+    # re-sweep. Its brought back history shows a step that went outside ARGUS, it has no
+    # history, or it was sorted differently before. A person checks what happened (#117).
+    RESTORED_LOST_WINDOW = "restored_lost_window"
 
 
 class Outcome(StrEnum):

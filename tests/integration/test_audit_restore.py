@@ -189,6 +189,21 @@ def test_lost_events_come_back_and_the_chain_matches_the_copies(lost: Lost) -> N
             3,
         )
         assert details["restored_up_to"] == lost.backup_last
+        # New records never get an ID that a brought back event names (#117).
+        assert result.next_ids is not None
+        with engine.connect() as connection:
+            highest_named: int = connection.execute(
+                text("select coalesce(max(email_id), 0) from audit_event")
+            ).scalar_one()
+            reserved = connection.execute(
+                text(
+                    "select actor, details from audit_event where event_type ="
+                    " 'audit_ids_reserved' order by chain_seq desc limit 1"
+                )
+            ).one()
+        assert result.next_ids["mailbox_email"] == highest_named + 1
+        assert reserved[0] == BY
+        assert reserved[1]["next_ids"] == result.next_ids
 
         # The restore check finds nothing newer than the restore any more, and the nightly
         # check finds nothing missing or changed.
@@ -205,7 +220,8 @@ def test_lost_events_come_back_and_the_chain_matches_the_copies(lost: Lost) -> N
     app = lost.app()
     try:
         add_events(app, 1)
-        assert last_seq(app) == lost.copied_last + 2
+        # Own event, then the reservation of the lost IDs, then the new one.
+        assert last_seq(app) == lost.copied_last + 3
         with app.connect() as connection:
             assert connection.execute(text("select * from audit_verify()")).first() is None
     finally:
@@ -453,6 +469,7 @@ def test_the_command_prints_the_lost_window_and_no_event_content(
     assert f"own event: chain number {last + 1} (audit_events_restored)" in out
     assert "hash chain: whole" in out
     assert "lost window: " in out and "no copy at all: " in out
+    assert "IDs of lost records reserved, next free: " in out
     assert "restore of audit events: done" in out
     # Only numbers, times, hashes and file names: no event content (NF-03).
     assert "restore_events_test" not in out and "step" not in out and "12.50" not in out
