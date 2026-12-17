@@ -33,7 +33,7 @@ Every statement can run twice. A downgrade keeps everything once an exception wa
 because it is part of the audit trail (NF-01).
 
 Revision ID: 0036
-Revises: 0031
+Revises: 0037
 Create Date: 2026-12-16
 """
 
@@ -42,7 +42,7 @@ from alembic import op
 from argus.db import run_script
 
 revision = "0036"
-down_revision = "0031"
+down_revision = "0037"
 branch_labels = None
 depends_on = None
 
