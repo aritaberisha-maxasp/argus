@@ -192,7 +192,7 @@ def test_lost_events_come_back_and_the_chain_matches_the_copies(lost: Lost) -> N
         # New records never get an ID that a brought back event names (#117).
         assert result.next_ids is not None
         with engine.connect() as connection:
-            highest_named = connection.execute(
+            highest_named: int = connection.execute(
                 text("select coalesce(max(email_id), 0) from audit_event")
             ).scalar_one()
             reserved = connection.execute(
