@@ -17,7 +17,8 @@ transfers.
     transfer ID. Once per transfer and status.
 
   Only the payment job writes a line, and only the digest job marks it listed, once, with the
-  day of the digest. Nothing is deleted.
+  day of the digest. If that day's digest never went out (its draft was gone or changed), the
+  line is listed again in a later digest. Nothing is deleted.
 - **Reject a failed invoice.** Until now a case that was in a payment run could not be closed
   (0002, 0016). Now an incoming invoice may be closed as rejected from its ``payment_failed``
   exception, by a person with a reason, but only when the last transfer that held it has a final
@@ -110,6 +111,16 @@ create unique index if not exists payment_digest_line_unfunded
 create unique index if not exists payment_digest_line_unknown
   on payment_digest_line (wise_payment_id, wise_status) where kind = 'unknown_wise_status';
 
+-- Whether the digest of a day finished without going out (draft gone or changed).
+create or replace function payment_digest_day_failed(d date) returns boolean
+language sql stable
+set search_path = pg_catalog, public, pg_temp as $$
+  select exists (select 1 from audit_event
+                 where event_type = 'exception_digest_sent'
+                   and details ->> 'day' = d::text
+                   and details ->> 'outcome' in ('draft_gone', 'draft_changed'))
+$$;
+
 create or replace function payment_digest_line_guard() returns trigger language plpgsql
 set search_path = pg_catalog, public, pg_temp as $$
 declare a text[] := current_actor(); r payment_run; w wise_payment;
@@ -122,7 +133,12 @@ begin
       raise exception 'only the digest job marks a payment line listed, not %',
         a[1] || ':' || a[2];
     end if;
-    if old.listed_on is not null or new.listed_on is null then
+    -- Listed once. Again only when the digest of that day never went out (its draft was gone
+    -- or changed), and then for a later day.
+    if new.listed_on is null
+       or (old.listed_on is not null
+           and not (new.listed_on > old.listed_on
+                    and payment_digest_day_failed(old.listed_on))) then
       raise exception 'payment line % is listed once', old.id;
     end if;
     if (new.kind, new.run_id, new.wise_payment_id, new.wise_status, new.facts, new.noted_at,
@@ -219,6 +235,7 @@ drop trigger wise_unknown_status_line on wise_transfer_status;
 drop function wise_unknown_status_line();
 drop table payment_digest_line;
 drop function payment_digest_line_guard();
+drop function payment_digest_day_failed(date);
 drop trigger payment_run_rejected on invoice_case;
 drop function payment_run_rejected();
 alter table payment_run_item drop constraint payment_run_item_removed_why_check;

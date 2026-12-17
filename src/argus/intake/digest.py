@@ -10,8 +10,8 @@ The digest also lists payment lines once (#242, migration 0040): a batch still w
 funding in Wise 5 working days after the hand over, and a Wise status ARGUS does not know. Each
 holds only the run date, counts, totals, the Wise transfer ID, invoice numbers and the status
 code Wise sent (lowercase letters and underscores, checked by the database). A line is marked
-listed with the day when the draft is recorded, so it is never listed again. In shadow mode no
-line is listed.
+listed with the day when the draft is recorded, so it is not listed again, unless that day's
+digest never went out (draft gone or changed). In shadow mode no line is listed.
 
 No open exceptions and no payment line, no digest: nothing is sent and nothing is recorded.
 
@@ -144,9 +144,10 @@ class PaymentLine:
     facts: Mapping[str, Any]
 
 
+# Not listed yet, or listed in a digest that never went out (draft gone or changed).
 _PAYMENT_LINES = """
     select id, kind, wise_status, facts from payment_digest_line
-    where listed_on is null order by id
+    where listed_on is null or payment_digest_day_failed(listed_on) order by id
 """
 
 
@@ -347,7 +348,7 @@ def _record_draft(
             db.execute(
                 text(
                     "update payment_digest_line set listed_on = :day"
-                    " where id = any(:ids) and listed_on is null"
+                    " where id = any(:ids) and (listed_on is null or listed_on < :day)"
                 ),
                 {"day": day, "ids": [line.line_id for line in lines]},
             )

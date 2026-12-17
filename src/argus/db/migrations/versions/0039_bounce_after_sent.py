@@ -122,10 +122,11 @@ begin
 end $$;
 
 -- When the payment job last read a sent transfer without news, so the next read waits a day.
--- A note for the job only: statuses are the audit trail (wise_transfer_status).
+-- A note for the job only: statuses are the audit trail (wise_transfer_status). The job gives
+-- the time of the read, the same clock it compares with on the next pass; it only moves on.
 create table if not exists wise_transfer_read (
   wise_payment_id bigint primary key references wise_payment(id),
-  read_at timestamptz not null                              -- set by the database
+  read_at timestamptz not null                              -- given by the payment job
 );
 
 create or replace function wise_transfer_read_guard() returns trigger language plpgsql
@@ -144,7 +145,9 @@ begin
   if tg_op = 'UPDATE' and new.wise_payment_id <> old.wise_payment_id then
     raise exception 'a read of a Wise transfer keeps its transfer';
   end if;
-  new.read_at := clock_timestamp();
+  if tg_op = 'UPDATE' and new.read_at < old.read_at then
+    raise exception 'a read of Wise transfer % does not go back in time', w.wise_transfer_id;
+  end if;
   return new;
 end $$;
 drop trigger if exists wise_transfer_read_guard on wise_transfer_read;
@@ -152,7 +155,7 @@ create trigger wise_transfer_read_guard before insert or update or delete
   on wise_transfer_read for each row execute function wise_transfer_read_guard();
 
 grant select on wise_transfer_read to argus_app;
-grant insert (wise_payment_id), update (read_at) on wise_transfer_read to argus_app;
+grant insert (wise_payment_id, read_at), update (read_at) on wise_transfer_read to argus_app;
 
 -- Who may move a case out of Paid, and where a bounced or sent case may go from the exception
 -- queue. Named to run after case_guard (triggers of one event run in name order).

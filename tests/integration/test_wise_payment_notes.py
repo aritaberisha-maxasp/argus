@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from sqlalchemy import Engine, text
 
 from argus.cases.model import Actor, ClosedReason, ExceptionReason, Outcome
@@ -22,7 +23,13 @@ from argus.cases.store import (
     resolve_exception,
     unit_of_work,
 )
-from argus.intake.digest import DIGEST_ACTOR, SENT_NOW, payment_lines, send_daily_digest
+from argus.intake.digest import (
+    DIGEST_ACTOR,
+    DRAFT_GONE,
+    SENT_NOW,
+    payment_lines,
+    send_daily_digest,
+)
 from argus.intake.mode import IntakeMode
 from argus.invoices_page.resolve import (
     BACK_TO_POOL_AFTER_FAILED,
@@ -41,8 +48,23 @@ from standins.graph.app import create_app
 from tests.integration import test_wise_paid
 from tests.integration.conftest import set_mode
 from tests.integration.test_case_store import status_of
-from tests.integration.test_exception_digest import APP_URL, client, mailbox, next_day
-from tests.integration.test_payment_run import BENJAMIN, INTAKE, choose, events, open_item
+from tests.integration.test_exception_digest import (
+    APP_URL,
+    CrashAfterSend,
+    _NoSend,
+    client,
+    mailbox,
+    next_day,
+)
+from tests.integration.test_payment_run import (
+    BENJAMIN,
+    INTAKE,
+    build,
+    choose,
+    events,
+    fresh_run,
+    open_item,
+)
 from tests.integration.test_wise_handover import Refuse, Through
 from tests.integration.test_wise_paid import handed_over, open_exceptions, statuses, wise_says
 from tests.unit.intake.graph_helpers import TOKEN as GRAPH_TOKEN
@@ -91,8 +113,11 @@ def track(app: Engine, standin: FastAPI, built: BuiltRun, now: datetime | None =
 
 
 def reads_nothing(app: Engine, built: BuiltRun, now: datetime | None = None) -> None:
+    """A pass where Wise must not be called at all. A call would fail (Refuse) and be counted
+    as failed, so both counts must stay at 0 (review of PR 251)."""
     with client_for(Refuse()) as wise:
-        assert track_transfers(app, wise, runs=[built.run_id], now=now).read == 0
+        result = track_transfers(app, wise, runs=[built.run_id], now=now)
+    assert (result.read, result.failed) == (0, 0)
 
 
 def lines_of(app: Engine, run_id: int) -> list[Any]:
@@ -258,6 +283,41 @@ def test_an_unknown_status_is_listed_once_in_the_next_digest(
     assert all(str(wise_id) not in m.body for m in mailbox(fake).sent[1:])
 
 
+def test_a_line_whose_digest_never_went_out_is_listed_again(
+    app: Engine, fake: FastAPI, vendor: str, standin: FastAPI
+) -> None:
+    """The draft of the day is recorded, then gone before it is sent: nothing went out, so the
+    line goes in the next digest (review of PR 251)."""
+    built, _, _, wise_id = handed_over(app, vendor, standin)
+    wise_says(standin, wise_id, "charged_back")
+    track(app, standin, built)
+    graph = client(fake)
+    first = next_day()
+    with pytest.raises(ConnectionError):
+        send_daily_digest(app, CrashAfterSend(_NoSend(graph)), APP_URL, today=first)
+    (draft_id,) = mailbox(fake).drafts
+    TestClient(fake).delete(f"/_standin/drafts/{draft_id}")
+    assert send_daily_digest(app, graph, APP_URL, today=first).outcome == DRAFT_GONE
+    assert mailbox(fake).sent == []
+    (line,) = lines_of(app, built.run_id)
+    assert line.listed_on == first
+
+    second = next_day()
+    assert send_daily_digest(app, graph, APP_URL, today=second).outcome == SENT_NOW
+    assert f"Wise reports transfer {wise_id}" in mailbox(fake).sent[0].body
+    (line,) = lines_of(app, built.run_id)
+    assert line.listed_on == second
+    # That one went out: not again.
+    send_daily_digest(app, graph, APP_URL, today=next_day())
+    assert all(str(wise_id) not in m.body for m in mailbox(fake).sent[1:])
+    # And the database refuses to move a line that went out to another day.
+    with pytest.raises(CaseRuleBroken), unit_of_work(app, DIGEST_ACTOR) as db:
+        db.execute(
+            text("update payment_digest_line set listed_on = listed_on + 30 where id = :i"),
+            {"i": line.id},
+        )
+
+
 def test_only_the_jobs_write_a_payment_line(app: Engine, vendor: str, standin: FastAPI) -> None:
     built, _, _, wise_id = handed_over(app, vendor, standin)
     wise_says(standin, wise_id, "charged_back")
@@ -415,6 +475,37 @@ def test_a_failed_payment_whose_transfer_still_waits_is_not_rejected(
         resolve_exception(
             db,
             exception_id,
+            Outcome.REJECTED,
+            resolution="Not ours",
+            case_to=S.CLOSED,
+            closed_reason=ClosedReason.REJECTED,
+        )
+    assert status_of(app, invoice) is S.EXCEPTION
+
+
+def test_a_failed_invoice_in_another_run_is_not_rejected(
+    app: Engine, vendor: str, standin: FastAPI
+) -> None:
+    """Its first transfer was cancelled for good, but the invoice already sits in a later run,
+    so rejecting it is refused (review of PR 251)."""
+    _, invoice, exception = failed(app, vendor, standin)
+    with unit_of_work(app, BENJAMIN) as db:
+        resolve_from_page(db, exception.id, Outcome.PUT_BACK_IN_POOL, "Pay it next run")
+    later_run = build(app, fresh_run())
+    assert open_item(app, invoice).run_id == later_run.run_id
+    with unit_of_work(app, RUN_ACTOR) as db:
+        again = open_exception(
+            db, ExceptionReason.PAYMENT_FAILED, "In a later run", case_id=invoice, facts={}
+        )
+
+    with app.connect() as db:
+        assert open_case_exception(db, again).choices == (BACK_TO_POOL_AFTER_FAILED,)
+    with pytest.raises(BadResolution), unit_of_work(app, BENJAMIN) as db:
+        resolve_from_page(db, again, Outcome.REJECTED, "Not ours")
+    with pytest.raises(CaseRuleBroken), unit_of_work(app, BENJAMIN) as db:
+        resolve_exception(
+            db,
+            again,
             Outcome.REJECTED,
             resolution="Not ours",
             case_to=S.CLOSED,
