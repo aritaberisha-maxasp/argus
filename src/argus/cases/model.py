@@ -115,6 +115,9 @@ class Outcome(StrEnum):
     RULE_SAVED = "rule_saved"
     CATEGORY_CHOSEN = "category_chosen"
     PUT_BACK_IN_POOL = "put_back_in_pool"
+    # A person sent an approved invoice back for approval because its G/L account was missing
+    # or changed; it goes back to Received and starts again (#229).
+    SENT_BACK_FOR_APPROVAL = "sent_back_for_approval"
 
 
 @dataclass(frozen=True)
