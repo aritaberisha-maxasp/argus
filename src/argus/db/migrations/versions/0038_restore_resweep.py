@@ -23,7 +23,7 @@ A downgrade removes the functions and the forward rule. The exception reason sta
 PostgreSQL cannot remove a value from a type, and exceptions with it stay part of the trail.
 
 Revision ID: 0038
-Revises: 0039
+Revises: 0040
 Create Date: 2026-12-16
 """
 
@@ -32,7 +32,7 @@ from alembic import op
 from argus.db import run_script
 
 revision = "0038"
-down_revision = "0039"
+down_revision = "0040"
 branch_labels = None
 depends_on = None
 
