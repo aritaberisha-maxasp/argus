@@ -191,7 +191,8 @@ def payment_line_text(line: PaymentLine) -> str:
         why = HOLD_WHY_TEXT.get(str(line.facts.get("why")), "stopped in ARGUS")
         amount = _money(int(line.facts.get("gross_minor") or 0), str(line.facts.get("currency")))
         return (
-            f"{run}: {what} {line.facts.get('document_number')} over {amount} was {why} after"
+            f"{run}: {what} {line.facts.get('document_number') or 'without a number'} over"
+            f" {amount} was {why} after"
             f" the hand over, but Wise paid it anyway (Wise transfer"
             f" {line.facts.get('wise_transfer_id')}). ARGUS marked it Paid. If it was held for a"
             " reason, ask the vendor to send the money back."

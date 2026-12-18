@@ -41,7 +41,7 @@ from tests.integration.test_case_store import status_of
 from tests.integration.test_exception_digest import APP_URL, client, mailbox, next_day
 from tests.integration.test_payment_run import BENJAMIN, INTAKE, choose, events, open_item
 from tests.integration.test_wise_handover import Refuse, Through
-from tests.integration.test_wise_paid import handed_over, open_exceptions, wise_says
+from tests.integration.test_wise_paid import handed_over, open_exceptions, statuses, wise_says
 from tests.unit.intake.graph_helpers import TOKEN as GRAPH_TOKEN
 from tests.unit.wise_helpers import client_for
 
@@ -214,6 +214,34 @@ def test_a_held_case_with_another_open_exception_waits_and_is_paid_once_that_end
     later = track(app, standin, built, days_later(1))
 
     assert (later.paid_after_hold, later.held_waiting) == (1, 0)
+    assert status_of(app, invoice) is S.PAID
+
+
+def test_a_refused_held_case_does_not_block_the_rest_of_the_transfer(
+    app: Engine, vendor: str, standin: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the database refuses one paid anyway, the sent status and the other cases of the
+    transfer still go through, and the next daily read tries again (code review of PR 253)."""
+    built, invoice, credit, wise_id, _ = held(app, vendor, standin)
+    wise_says(standin, wise_id, SENT)
+
+    def refused(db: Any, exception_id: int, outcome: Outcome, **_: Any) -> None:
+        # Paid anyway from a person: the database refuses it inside the savepoint.
+        db.execute(text("select set_config('argus.actor', 'user:nobody', true)"))
+        resolve_exception(db, exception_id, outcome, case_to=S.PAID)
+
+    monkeypatch.setattr("argus.payments.paid.resolve_exception", refused)
+    first = track(app, standin, built)
+    monkeypatch.undo()
+
+    assert (first.paid, first.paid_after_hold, first.held_refused) == (1, 0, 1)
+    assert status_of(app, credit) is S.PAID
+    assert status_of(app, invoice) is S.EXCEPTION
+    assert statuses(app, wise_id)[-1] == SENT
+
+    later = track(app, standin, built, days_later(1))
+
+    assert (later.paid_after_hold, later.held_refused) == (1, 0)
     assert status_of(app, invoice) is S.PAID
 
 

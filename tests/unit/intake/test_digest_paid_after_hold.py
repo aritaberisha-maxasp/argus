@@ -36,5 +36,11 @@ def test_a_direct_debit_credit_note_says_so() -> None:
     assert "was marked as paid by direct debit in ARGUS after the hand over" in said
 
 
+def test_a_missing_number_is_said_plainly() -> None:
+    assert "Invoice without a number over EUR 1,234.56" in payment_line_text(
+        line(document_number=None)
+    )
+
+
 def test_an_unknown_why_is_not_guessed() -> None:
     assert "was stopped in ARGUS after the hand over" in payment_line_text(line(why=None))

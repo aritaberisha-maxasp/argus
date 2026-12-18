@@ -140,6 +140,7 @@ class PaidPass:
     bounced: int = 0  # cases whose Paid status the bounce took back
     paid_after_hold: int = 0  # held cases Wise paid anyway, now Paid (#248)
     held_waiting: int = 0  # held cases Wise paid anyway that wait for another exception
+    held_refused: int = 0  # held cases Wise paid anyway that the database refused to mark paid
     ignored: int = 0  # transfers with a status after sent that is not a bounce
     failed: int = 0  # transfers ARGUS could not read or record
 
@@ -302,7 +303,20 @@ def _paid_after_hold(db: Connection, payment: Any, held: list[Any], result: Paid
                 case.id,
             )
             continue
-        resolve_exception(db, stop[0].id, Outcome.PAID_ANYWAY, case_to=CaseStatus.PAID)
+        try:
+            # A savepoint: if the database refuses one case, the sent status and the other
+            # cases of the transfer still go through (code review of PR 253).
+            with db.begin_nested():
+                resolve_exception(db, stop[0].id, Outcome.PAID_ANYWAY, case_to=CaseStatus.PAID)
+        except Exception:
+            result.held_refused += 1
+            log.exception(
+                "Held case %s of Wise transfer %s could not be marked paid anyway; it stays in"
+                " the exception queue and the next daily read tries again",
+                case.id,
+                payment.wise_transfer_id,
+            )
+            continue
         result.paid_after_hold += 1
         log.warning(
             "Wise sent transfer %s although case %s was held after the hand over; it is Paid",

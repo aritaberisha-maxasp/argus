@@ -300,7 +300,8 @@ SENT_ANYWAY = (
     "Wise already sent the payment for this invoice, so the vendor got the money even though"
     " it was held. It cannot go back to the pool, because the next payment run would pay it"
     " again. ARGUS marks it Paid by itself once the other open exception of this invoice is"
-    " resolved. Check with the vendor whether the money should come back."
+    " resolved. Check with the vendor whether the money should come back. If Wise later reports"
+    " that it bounced back, the invoice can go back to the pool."
 )
 
 
