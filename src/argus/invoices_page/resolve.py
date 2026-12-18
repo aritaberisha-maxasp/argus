@@ -293,11 +293,14 @@ NOTES: dict[ExceptionReason, str] = {
 
 
 # Held after the hand over, but Wise sent the money anyway (#242). Going back to the pool would
-# pay the vendor twice, so the page refuses it (migration 0039 refuses it too).
+# pay the vendor twice, so the page refuses it (migration 0039 refuses it too). The payment job
+# marks such a case Paid by itself (#248); the page only shows it while another exception of the
+# case is still open.
 SENT_ANYWAY = (
     "Wise already sent the payment for this invoice, so the vendor got the money even though"
     " it was held. It cannot go back to the pool, because the next payment run would pay it"
-    " again. Check with the vendor whether the money should come back. If Wise later reports"
+    " again. ARGUS marks it Paid by itself once the other open exception of this invoice is"
+    " resolved. Check with the vendor whether the money should come back. If Wise later reports"
     " that it bounced back, the invoice can go back to the pool."
 )
 

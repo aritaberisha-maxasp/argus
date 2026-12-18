@@ -34,9 +34,16 @@ that the money came back, each credit note from Paid back to Booked. The trail k
 event; the bounce is a new one. A case that left the run before is not touched. Any other status
 after sent is logged and not recorded. In shadow mode, or without Wise, nothing is read.
 
-A case that is not In payment run any more (for example held after the hand over and waiting in
-the exception queue, #47) is left alone; its trail still shows the status. Logs hold IDs and
-counts only (NF-03).
+A case held after the hand over (or flagged as paid by direct debit) waits in the exception
+queue as ``transfer_to_remove`` for Benjamin to remove its transfer in Wise (#47). If Wise sends
+the money anyway, the vendor was paid: ARGUS ends that exception as ``paid_anyway`` and marks
+the case Paid in the same unit of work (#248, Arita's choice on 17 Dec 2026). The database adds
+``paid_after_hold`` to the trail and a line for the next daily digest (migration 0042). If the
+case has another open exception too, it waits for that one; each daily read after sent tries
+again. A later bounce takes the Paid status back as for any paid case.
+
+Any other case that is not In payment run any more is left alone; its trail still shows the
+status. Logs hold IDs and counts only (NF-03).
 """
 
 import logging
@@ -48,8 +55,8 @@ from typing import Any
 
 from sqlalchemy import Connection, Engine, text
 
-from argus.cases.model import CaseKind, CaseStatus, ExceptionReason
-from argus.cases.store import move_case, open_exception, unit_of_work
+from argus.cases.model import CaseKind, CaseStatus, ExceptionReason, Outcome
+from argus.cases.store import move_case, open_exception, resolve_exception, unit_of_work
 from argus.intake.mode import is_live
 from argus.payments.handover import LOCK
 from argus.payments.run import RUN_ACTOR
@@ -131,6 +138,9 @@ class PaidPass:
     unknown: int = 0  # transfers with a status ARGUS does not know
     left_run: int = 0  # cases Wise paid after they had left the run
     bounced: int = 0  # cases whose Paid status the bounce took back
+    paid_after_hold: int = 0  # held cases Wise paid anyway, now Paid (#248)
+    held_waiting: int = 0  # held cases Wise paid anyway that wait for another exception
+    held_refused: int = 0  # held cases Wise paid anyway that the database refused to mark paid
     ignored: int = 0  # transfers with a status after sent that is not a bounce
     failed: int = 0  # transfers ARGUS could not read or record
 
@@ -211,7 +221,7 @@ def track_transfers(
                     payment.wise_transfer_id,
                 )
                 result.ignored += 1
-            step = partial(_read, at=moment)
+            step = partial(_read_after_sent, at=moment, result=result)
         elif status and status != payment.last_status:
             step = partial(_record, status=status, result=result)
         elif status_kind(status) == "waiting":
@@ -243,6 +253,78 @@ def _read(db: Connection, payment: Any, *, at: datetime) -> None:
     )
 
 
+def _read_after_sent(db: Connection, payment: Any, *, at: datetime, result: PaidPass) -> None:
+    """A daily read after sent without a bounce. A case held after the hand over that could not
+    be marked paid anyway yet (another exception was open) gets another try (#248)."""
+    _read(db, payment, at=at)
+    db.execute(text(LOCK))
+    held = [r for r in _cases(db, payment) if r.in_run and r.status == CaseStatus.EXCEPTION.value]
+    _paid_after_hold(db, payment, held, result)
+
+
+_CASES = """
+    select c.id, c.kind, c.status::text as status, c.document_number,
+           exists (select 1 from payment_run_item i where i.case_id = c.id
+                   and i.run_id = w.run_id and i.removed_at is null) as in_run
+    from wise_payment w
+    join payment_transfer_case l on l.transfer_id = w.transfer_id
+    join invoice_case c on c.id = l.case_id
+    where w.id = :p order by c.id for update of c
+"""
+
+
+def _cases(db: Connection, payment: Any) -> list[Any]:
+    """The cases of the transfer, locked, and whether each is still in the transfer's run."""
+    return list(db.execute(text(_CASES), {"p": payment.id}).all())
+
+
+# The open exceptions of a case: paid anyway only when the transfer to remove is the last one.
+_OPEN_EXCEPTIONS = """
+    select id, reason::text as reason from exception_item
+    where case_id = :c and resolved_at is null order by id for update
+"""
+
+
+def _paid_after_hold(db: Connection, payment: Any, held: list[Any], result: PaidPass) -> None:
+    """Wise sent the money of cases that were held after the hand over (#248): each one whose
+    only open exception is the transfer to remove ends as paid anyway and moves to Paid. The
+    database allows that only for the payment job, only once Wise said sent (0042)."""
+    for case in held:
+        open_ = db.execute(text(_OPEN_EXCEPTIONS), {"c": case.id}).all()
+        stop = [e for e in open_ if e.reason == ExceptionReason.TRANSFER_TO_REMOVE.value]
+        if not stop:
+            continue
+        if len(open_) > 1:
+            result.held_waiting += 1
+            log.warning(
+                "Wise sent transfer %s for held case %s, which has another open exception;"
+                " it is marked paid once that one ends",
+                payment.wise_transfer_id,
+                case.id,
+            )
+            continue
+        try:
+            # A savepoint: if the database refuses one case, the sent status and the other
+            # cases of the transfer still go through (code review of PR 253).
+            with db.begin_nested():
+                resolve_exception(db, stop[0].id, Outcome.PAID_ANYWAY, case_to=CaseStatus.PAID)
+        except Exception:
+            result.held_refused += 1
+            log.exception(
+                "Held case %s of Wise transfer %s could not be marked paid anyway; it stays in"
+                " the exception queue and the next daily read tries again",
+                case.id,
+                payment.wise_transfer_id,
+            )
+            continue
+        result.paid_after_hold += 1
+        log.warning(
+            "Wise sent transfer %s although case %s was held after the hand over; it is Paid",
+            payment.wise_transfer_id,
+            case.id,
+        )
+
+
 def _record(db: Connection, payment: Any, *, status: str, result: PaidPass) -> None:
     db.execute(text(LOCK))
     # The status row first: the database refuses a second one for the same status, and Paid
@@ -265,18 +347,7 @@ def _record(db: Connection, payment: Any, *, status: str, result: PaidPass) -> N
     # Only the cases still in this transfer's run. A case that left it (removed in Wise after a
     # hold, #47, or back in the pool) may sit in a later run with a transfer of its own, which
     # this status says nothing about (review of PR 238).
-    rows = db.execute(
-        text(
-            "select c.id, c.kind, c.status::text as status, c.document_number,"
-            "       exists (select 1 from payment_run_item i where i.case_id = c.id"
-            "               and i.run_id = w.run_id and i.removed_at is null) as in_run"
-            " from wise_payment w"
-            " join payment_transfer_case l on l.transfer_id = w.transfer_id"
-            " join invoice_case c on c.id = l.case_id"
-            " where w.id = :p order by c.id for update of c"
-        ),
-        {"p": payment.id},
-    ).all()
+    rows = _cases(db, payment)
     if payment.last_status == SENT:
         _bounced(db, payment, status, [r for r in rows if r.in_run], result)
         return
@@ -306,6 +377,9 @@ def _record(db: Connection, payment: Any, *, status: str, result: PaidPass) -> N
                 },
             )
             result.failed_cases += 1
+    if kind == "sent":
+        held = [r for r in rows if r.in_run and r.status == CaseStatus.EXCEPTION.value]
+        _paid_after_hold(db, payment, held, result)
 
 
 def _bounced(db: Connection, payment: Any, status: str, rows: list[Any], result: PaidPass) -> None:

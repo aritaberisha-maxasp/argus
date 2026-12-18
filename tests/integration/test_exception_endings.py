@@ -49,11 +49,13 @@ COMMENT = "Rang Erika Mustermann, the number is right"  # made up, stays out of 
 CLOSING = {Outcome.REJECTED, Outcome.CONFIRMED_DUPLICATE}
 # Sent back for approval is its own ending for two booking problems only, with its own rules
 # and tests (#229, tests/integration/test_send_back_for_approval.py), so a failed check cannot
-# carry on with it.
+# carry on with it. Paid anyway is the payment job's own ending for a transfer to remove only,
+# with its own rules and tests (#248, tests/integration/test_wise_paid_after_hold.py).
 CARRY_ON = [
     o
     for o in Outcome
-    if o not in CLOSING and o not in (Outcome.NOT_A_DUPLICATE, Outcome.SENT_BACK_FOR_APPROVAL)
+    if o not in CLOSING
+    and o not in (Outcome.NOT_A_DUPLICATE, Outcome.SENT_BACK_FOR_APPROVAL, Outcome.PAID_ANYWAY)
 ]
 
 _counter = itertools.count(1)

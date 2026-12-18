@@ -95,6 +95,8 @@ EVENT_TEXT: dict[str, str] = {
     "wise_transfer_added": "ARGUS added the transfer for the invoice to a batch in Wise, unfunded",
     # What Wise did with the transfer after Benjamin funded it (#51).
     "wise_transfer_status_changed": "Wise reported a new status for the transfer of the invoice",
+    # Held after the hand over, but Wise sent the money anyway (#248).
+    "paid_after_hold": "Wise paid the invoice after it was held",
     "payment_stop_notice_not_sent": (
         "ARGUS did not email Benjamin to remove the transfer in Wise (shadow mode)"
     ),
@@ -139,6 +141,7 @@ OUTCOME_TEXT: dict[Outcome, str] = {
     Outcome.RULE_SAVED: "rule saved",
     Outcome.CATEGORY_CHOSEN: "category chosen",
     Outcome.PUT_BACK_IN_POOL: "put back in the pool",
+    Outcome.PAID_ANYWAY: "paid by Wise anyway",
 }
 
 # What the hash does not cover (compliance review of PR 181). Names come from the approver table
@@ -317,6 +320,12 @@ WITHDRAWN_TEXT = {
 }
 
 
+# Why a case was stopped after the hand over to Wise (#47), for the paid after hold event (#248).
+HOLD_WHY_TEXT = {
+    "payment_hold": "held back",
+    "direct_debit": "marked as paid by direct debit",
+}
+
 REMOVED_TEXT = {
     "payment_hold": "held back, back in the pool",
     "direct_debit": "paid by direct debit, back in the pool",
@@ -420,6 +429,12 @@ def describe(
         said := _payment_text(event_type, details, what)
     ):
         return said
+    if event_type == "paid_after_hold" and (run := _run_text(details)):
+        why = HOLD_WHY_TEXT.get(str(details.get("why")), "stopped")
+        return (
+            f"Wise paid the {what} in {run} (Wise transfer {details.get('wise_transfer_id')})"
+            f" although it was {why} after the hand over, so ARGUS marked it Paid"
+        )
     if event_type.startswith(("datev_booking_", "booked_in_datev", "datev_unreachable")) and (
         said := _booking_text(event_type, details, what)
     ):
