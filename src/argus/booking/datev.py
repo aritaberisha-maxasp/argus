@@ -44,6 +44,11 @@ reads ``list_postings`` for the vendor account on the document date first (ADR 0
   fiscal year) and takes it as booked, and if it still finds nothing it asks the person again
   rather than send. "Not in DATEV, send it" means it is not: ARGUS sends it once more. The
   database refuses a new attempt without that choice (migration 0031).
+  When DATEV cannot be reached to look (DATEV down, a network or sign in failure), the lookup
+  is recorded as failed (event ``datev_unreachable``) and counts for the hourly limit like any
+  other. If no lookup reached DATEV in the working day, the case goes to the exception queue in
+  the same way, with a sentence that says DATEV could not be reached and the same two choices
+  (#245, migration 0041). So a long outage cannot silently hold invoices back.
 
 **What stops a booking.** Each goes to the exception queue with a sentence for Benjamin, who
 sees it on the queue page and in the daily digest (BK-06, EX-03):
@@ -523,6 +528,9 @@ class BookingPass:
     # Still not shown a working day after a lost answer, or after a person's "fixed in DATEV":
     # in the exception queue, a person checks DATEV (#228)
     not_found: int = 0
+    # Lookups after a lost answer that could not reach DATEV (down, network, sign in; #245).
+    # Recorded like a lookup that found nothing; a working day of them goes to a person.
+    unreachable: int = 0
     unclear: int = 0  # after a lost answer DATEV holds another amount; exception queue
     waiting: int = 0  # another currency than EUR and no Wise rate yet; the next pass retries
     rate_flagged: int = 0  # no Wise rate for a working day, now in the exception queue
@@ -634,7 +642,8 @@ def book_approved(
         log.info(
             "DATEV booking: %d booked (%d found after a lost answer, %d found before sending),"
             " %d refused, %d stopped before sending, %d not sent, %d unclear, %d waiting for"
-            " DATEV to show a booking, %d not found in DATEV for a person to check, %d waiting"
+            " DATEV to show a booking (%d lookups could not reach DATEV), %d not found in DATEV"
+            " for a person to check, %d waiting"
             " for a Wise rate (%d sent to the exception queue, %d back from it), %d failed",
             result.booked,
             result.found_by_lookup - result.found_before_sending,
@@ -644,6 +653,7 @@ def book_approved(
             result.not_sent,
             result.unclear,
             result.waiting_for_datev,
+            result.unreachable,
             result.not_found,
             result.waiting,
             result.rate_flagged,
@@ -1068,8 +1078,11 @@ def _look_up(
             int(sent.vendor_account), sent.document_date, sent.document_date
         )
     except DatevError:
-        log.warning("Case %s: DATEV could not be asked about attempt %s yet", sent.case_id, attempt)
-        result.failed += 1
+        # DATEV down, network or sign in failure (#245): recorded like a lookup that found
+        # nothing, so a long outage reaches a person too.
+        log.warning("Case %s: DATEV could not be asked about attempt %s", sent.case_id, attempt)
+        result.unreachable += 1
+        _not_found(engine, attempt, sent, result, now, until, reached=False)
         return
     same_number = [p for p in postings if p.document_number == sent.document_number]
     gross = _posted_gross(sent.kind, from_cents(sent.gross_minor))
@@ -1110,19 +1123,27 @@ def _look_up(
 
 
 def _not_found(
-    engine: Engine, attempt: int, sent: Any, result: BookingPass, now: datetime, until: datetime
+    engine: Engine,
+    attempt: int,
+    sent: Any,
+    result: BookingPass,
+    now: datetime,
+    until: datetime,
+    *,
+    reached: bool = True,
 ) -> None:
-    """DATEV does not show the booking after a lost answer (#228). It may still come, so ARGUS
-    records the lookup and keeps the attempt open, which keeps every other path from sending
-    the case. Once a working day has passed since it was sent (``until``), a person checks
-    DATEV."""
+    """DATEV does not show the booking after a lost answer (#228), or could not be reached to
+    look (``reached`` false, #245). It may still come, so ARGUS records the lookup and keeps the
+    attempt open, which keeps every other path from sending the case. Once a working day has
+    passed since it was sent (``until``), a person checks DATEV: as "not found" when a lookup
+    reached DATEV in that time, else as "DATEV could not be reached"."""
     with unit_of_work(engine, BOOKING_ACTOR) as db:
         db.execute(
             text(
-                "insert into datev_booking_lookup (booking_id, looked_from, looked_to)"
-                " values (:id, :day, :day)"
+                "insert into datev_booking_lookup (booking_id, looked_from, looked_to, reached)"
+                " values (:id, :day, :day, :reached)"
             ),
-            {"id": attempt, "day": sent.document_date},
+            {"id": attempt, "day": sent.document_date, "reached": reached},
         )
         if now < until:
             result.waiting_for_datev += 1
@@ -1135,23 +1156,48 @@ def _not_found(
             return
         what = _what(sent.kind)
         sent_on = berlin_date(sent.sent_at).strftime("%d.%m.%Y")
+        ever_reached: bool = db.execute(
+            text(
+                "select exists (select 1 from datev_booking_lookup where booking_id = :id"
+                " and reached)"
+            ),
+            {"id": attempt},
+        ).scalar_one()
         _end(db, attempt, "unclear")
-        open_exception(
-            db,
-            ExceptionReason.BOOKING_NOT_FOUND,
-            f"ARGUS sent this {what} to DATEV on {sent_on}, but the answer got lost, and a "
-            f"working day later DATEV still does not show it. ARGUS sent nothing again, so it "
-            f"is never booked twice. Check in DATEV whether {what} number "
-            f"{sent.document_number} is booked on vendor account {sent.vendor_account}. If it "
-            "is, correct nothing and pick “Fixed in DATEV, carry on”: ARGUS looks again and "
-            "takes it as booked. If it is not, pick “Not in DATEV, send it” and ARGUS sends it "
-            "once more. " + _reject_only(sent.kind),
-            case_id=sent.case_id,
-            facts={"problem": "not_found_after_lost_answer", "booking_id": attempt},
-        )
+        if ever_reached:
+            open_exception(
+                db,
+                ExceptionReason.BOOKING_NOT_FOUND,
+                f"ARGUS sent this {what} to DATEV on {sent_on}, but the answer got lost, and a "
+                f"working day later DATEV still does not show it. ARGUS sent nothing again, so "
+                f"it is never booked twice. Check in DATEV whether {what} number "
+                f"{sent.document_number} is booked on vendor account {sent.vendor_account}. If "
+                "it is, correct nothing and pick “Fixed in DATEV, carry on”: ARGUS looks again "
+                "and takes it as booked. If it is not, pick “Not in DATEV, send it” and ARGUS "
+                "sends it once more. " + _reject_only(sent.kind),
+                case_id=sent.case_id,
+                facts={"problem": "not_found_after_lost_answer", "booking_id": attempt},
+            )
+        else:
+            open_exception(
+                db,
+                ExceptionReason.BOOKING_NOT_FOUND,
+                f"ARGUS sent this {what} to DATEV on {sent_on}, but the answer got lost. For a "
+                f"working day ARGUS could not reach DATEV to check whether {what} number "
+                f"{sent.document_number} is booked on vendor account {sent.vendor_account} "
+                "(DATEV down, or a network or sign in failure). ARGUS sent nothing again, so it "
+                "is never booked twice. Check in DATEV yourself. If it is booked, correct "
+                "nothing and pick “Fixed in DATEV, carry on”: ARGUS looks again once it can "
+                "reach DATEV and takes it as booked. If it is not, pick “Not in DATEV, send it” "
+                "and ARGUS sends it once more. If DATEV does not open for you either, tell "
+                "Arita. " + _reject_only(sent.kind),
+                case_id=sent.case_id,
+                facts={"problem": "datev_unreachable", "booking_id": attempt},
+            )
     log.warning(
-        "Case %s is still not in DATEV a working day after a lost answer, a person checks",
+        "Case %s: %s a working day after a lost answer, a person checks",
         sent.case_id,
+        "still not in DATEV" if ever_reached else "DATEV could not be reached",
     )
     result.not_found += 1
 

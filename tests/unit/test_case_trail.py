@@ -165,6 +165,13 @@ BOOKING_SENTENCES = [
         "ARGUS looked in DATEV for the booking of the invoice from 01.01.2026 to 20.11.2026 and"
         " did not find it yet. It sends nothing again by itself",
     ),
+    (
+        "datev_unreachable",
+        {"booking_id": 7, "looked_from": "2026-11-02", "looked_to": "2026-11-02"},
+        "ARGUS could not reach DATEV to look for the booking of the invoice on 02.11.2026. It"
+        " sends nothing again by itself",
+    ),
+    ("datev_unreachable", {}, "ARGUS could not reach DATEV to look for the booking"),
 ]
 
 

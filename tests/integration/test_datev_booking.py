@@ -2129,12 +2129,20 @@ def test_after_a_lost_answer_the_stored_eur_amount_is_looked_up_not_a_new_rate(
     first = book_approved(
         app, losing, cases=[case_id], live=always_live, rates=Rates({"USD": "0.92"})
     )
-    assert (first.booked, first.failed) == (0, 1)
+    # The failed lookup is recorded and counts for the hourly limit (#245).
+    assert (first.booked, first.unreachable, first.waiting_for_datev) == (0, 1, 1)
     [open_attempt] = attempts(app, case_id)
     assert open_attempt.outcome is None
 
     newer = Rates({"USD": "0.95"})
-    second = book_approved(app, datev, cases=[case_id], live=always_live, rates=newer)
+    second = book_approved(
+        app,
+        datev,
+        cases=[case_id],
+        live=always_live,
+        rates=newer,
+        now=lambda: after_a_working_day(app, case_id, minutes=-1),  # the next look, in the day
+    )
 
     assert (second.booked, second.found_by_lookup) == (1, 1)
     assert newer.asked == []  # an open attempt is looked up, never converted again
