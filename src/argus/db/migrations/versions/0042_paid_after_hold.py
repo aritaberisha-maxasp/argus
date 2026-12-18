@@ -40,7 +40,7 @@ Every statement can run twice. A downgrade keeps everything once a case ended as
 because it is part of the audit trail (NF-01).
 
 Revision ID: 0042
-Revises: 0038
+Revises: 0041
 Create Date: 2026-12-18
 """
 
@@ -54,7 +54,7 @@ from sqlalchemy import Connection, text
 from argus.db import run_script
 
 revision = "0042"
-down_revision = "0038"
+down_revision = "0041"
 branch_labels = None
 depends_on = None
 

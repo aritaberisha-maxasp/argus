@@ -114,6 +114,8 @@ EVENT_TEXT: dict[str, str] = {
     ),
     # The answer got lost and DATEV does not show the booking yet; ARGUS looks again (#228).
     "datev_booking_not_found": "ARGUS looked in DATEV and did not find the booking yet",
+    # DATEV could not be reached for that lookup (#245).
+    "datev_unreachable": "ARGUS could not reach DATEV to look for the booking",
     # The voucher link of a booking opened (#42, NF-01).
     "voucher_opened": "A person opened the voucher",
 }
@@ -396,6 +398,12 @@ def _booking_text(event_type: str, details: dict[str, Any], what: str) -> str | 
             f"ARGUS looked in DATEV for the booking of the {what} {days} and did not find it"
             " yet. It sends nothing again by itself"
         )
+    if event_type == "datev_unreachable" and details.get("looked_from"):
+        # #245: DATEV down, or a network or sign in failure.
+        return (
+            f"ARGUS could not reach DATEV to look for the booking of the {what} on"
+            f" {_day_text(details['looked_from'])}. It sends nothing again by itself"
+        )
     return None
 
 
@@ -427,7 +435,7 @@ def describe(
             f"Wise paid the {what} in {run} (Wise transfer {details.get('wise_transfer_id')})"
             f" although it was {why} after the hand over, so ARGUS marked it Paid"
         )
-    if event_type.startswith(("datev_booking_", "booked_in_datev")) and (
+    if event_type.startswith(("datev_booking_", "booked_in_datev", "datev_unreachable")) and (
         said := _booking_text(event_type, details, what)
     ):
         return said
