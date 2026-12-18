@@ -90,7 +90,9 @@ def track(app: Engine, standin: FastAPI, built: BuiltRun, now: datetime | None =
     return result
 
 
-def held(app: Engine, vendor: str, standin: FastAPI, *, which: str = "invoice") -> tuple:
+def held(
+    app: Engine, vendor: str, standin: FastAPI, *, which: str = "invoice"
+) -> tuple[BuiltRun, int, int, int, int]:
     """A run handed over; then Benjamin holds the invoice (or the credit note). Returns the run,
     the invoice, the credit note, the Wise transfer ID and the held case."""
     built, invoice, credit, wise_id = handed_over(app, vendor, standin)
