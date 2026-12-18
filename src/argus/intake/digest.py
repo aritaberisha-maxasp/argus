@@ -139,7 +139,7 @@ class PaymentLine:
     """A payment line for the digest (#242). ``facts`` are filled in by the database."""
 
     line_id: int
-    kind: str  # unfunded_batch or unknown_wise_status
+    kind: str  # unfunded_batch, unknown_wise_status or paid_after_hold
     wise_status: str | None
     facts: Mapping[str, Any]
 
@@ -165,6 +165,13 @@ def _money(minor: int, currency: str) -> str:
     return f"{currency} {minor / 100:,.2f}"
 
 
+# Why a case was stopped after the hand over (#47), in plain words for the digest (#248).
+HOLD_WHY_TEXT = {
+    "payment_hold": "held back in ARGUS",
+    "direct_debit": "marked as paid by direct debit in ARGUS",
+}
+
+
 def payment_line_text(line: PaymentLine) -> str:
     """One payment line in plain words. Only dates, numbers, invoice numbers and the status code
     Wise sent."""
@@ -178,6 +185,16 @@ def payment_line_text(line: PaymentLine) -> str:
         return (
             f"{run}: {transfers} {noun} for funding in Wise, 5 working days after the hand"
             f" over. Total {total}. Fund the batch in Wise, or cancel it there."
+        )
+    if line.kind == "paid_after_hold":
+        what = "Credit note" if line.facts.get("kind") == "incoming_credit_note" else "Invoice"
+        why = HOLD_WHY_TEXT.get(str(line.facts.get("why")), "stopped in ARGUS")
+        amount = _money(int(line.facts.get("gross_minor") or 0), str(line.facts.get("currency")))
+        return (
+            f"{run}: {what} {line.facts.get('document_number')} over {amount} was {why} after"
+            f" the hand over, but Wise paid it anyway (Wise transfer"
+            f" {line.facts.get('wise_transfer_id')}). ARGUS marked it Paid. If it was held for a"
+            " reason, ask the vendor to send the money back."
         )
     numbers = ", ".join(str(n) for n in line.facts.get("invoice_numbers") or [])
     return (
@@ -205,7 +222,8 @@ def render_digest(
 ) -> tuple[str, str]:
     """The subject and the HTML body of the digest. Only fixed words, numbers, dates and links:
     nothing from an email, a document or the detail text (NF-03). Payment lines add run dates,
-    totals, invoice numbers and Wise transfer IDs (#242)."""
+    totals, invoice numbers and Wise transfer IDs (#242), and for an invoice Wise paid after a
+    hold its amount and whether it was held or a direct debit, never the IBAN (#248)."""
     count = len(rows)
     noun = "exception" if count == 1 else "exceptions"
     subject = _subject(count, len(lines), day)

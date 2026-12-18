@@ -122,6 +122,9 @@ class Outcome(StrEnum):
     # A person sent an approved invoice back for approval because its G/L account was missing
     # or changed; it goes back to Received and starts again (#229).
     SENT_BACK_FOR_APPROVAL = "sent_back_for_approval"
+    # Held after the hand over to Wise, but Wise sent the money anyway: the payment job ends the
+    # transfer to remove and marks the case Paid (#248, migration 0042). Never a person's choice.
+    PAID_ANYWAY = "paid_anyway"
 
 
 @dataclass(frozen=True)

@@ -403,19 +403,36 @@ def test_only_the_payment_job_notes_a_read(app: Engine, vendor: str, standin: Fa
 
 def held_then_sent(app: Engine, vendor: str, standin: FastAPI) -> tuple[BuiltRun, int, int, int]:
     """Benjamin holds the invoice after the hand over, but releases the batch in Wise before
-    removing its transfer, and Wise sends the money."""
+    removing its transfer, and Wise sends the money. Since #248 ARGUS then marks it Paid by
+    itself (tests/integration/test_wise_paid_after_hold.py), unless another exception of the
+    invoice is still open: here one is, so the transfer to remove stays in the queue."""
     built, invoice, credit, wise_id = handed_over(app, vendor, standin)
     choose(app, invoice, PaymentChoice.HOLD, "Hold after hand over")
+    with unit_of_work(app, INTAKE) as db:
+        open_exception(db, ExceptionReason.INVOICE_CHECK_FAILED, "Check again.", case_id=invoice)
     wise_says(standin, wise_id, SENT)
-    track(app, standin, built)
+    assert track(app, standin, built).held_waiting == 1
     assert status_of(app, invoice) is S.EXCEPTION
     assert status_of(app, credit) is S.PAID
     return built, invoice, credit, wise_id
 
 
+def end_the_other_exception(app: Engine, invoice: int) -> None:
+    (other,) = [
+        e
+        for e in open_exceptions(app, invoice)
+        if e.reason != ExceptionReason.TRANSFER_TO_REMOVE.value
+    ]
+    with unit_of_work(app, BENJAMIN) as db:
+        resolve_exception(db, other.id, Outcome.ACCEPTED_WITH_COMMENT, resolution="Checked")
+
+
 def transfer_to_remove(app: Engine, invoice: int) -> Any:
-    (exception,) = open_exceptions(app, invoice)
-    assert exception.reason == ExceptionReason.TRANSFER_TO_REMOVE.value
+    (exception,) = [
+        e
+        for e in open_exceptions(app, invoice)
+        if e.reason == ExceptionReason.TRANSFER_TO_REMOVE.value
+    ]
     return exception
 
 
@@ -433,7 +450,8 @@ def test_removed_in_wise_is_refused_once_wise_sent_the_money(
     with pytest.raises(BadResolution) as refused, unit_of_work(app, BENJAMIN) as db:
         resolve_from_page(db, exception.id, Outcome.PUT_BACK_IN_POOL, "Removed in Wise")
     assert str(refused.value) == SENT_ANYWAY
-    # The database refuses it too.
+    # The database refuses it too, once the other exception no longer keeps the case stopped.
+    end_the_other_exception(app, invoice)
     with pytest.raises(CaseRuleBroken), unit_of_work(app, BENJAMIN) as db:
         resolve_exception(
             db,
@@ -450,6 +468,7 @@ def test_removed_in_wise_is_offered_again_once_the_money_came_back(
     app: Engine, vendor: str, standin: FastAPI
 ) -> None:
     built, invoice, credit, wise_id = held_then_sent(app, vendor, standin)
+    end_the_other_exception(app, invoice)
     wise_says(standin, wise_id, "bounced_back")
 
     result = track(app, standin, built, days_later(1))
