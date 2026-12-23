@@ -16,9 +16,9 @@ param retentionDays = 4018
 // never lowered.
 param databaseBackupYears = 10
 
-// Switch to true in a PR of its own once Arita has given the backup vault's identity its two
-// roles (docs/operations/backup-and-restore.md, step 2). Before that, the deploy would fail.
-param databaseBackupProtected = false
+// On since 23 Dec 2026: Arita gave the backup vault's identity its two
+// roles (docs/operations/backup-and-restore.md) and registered Microsoft.AlertsManagement.
+param databaseBackupProtected = true
 
 // The identity that runs the migrations (#81). Not secret; the pipeline passes the real
 // values as GitHub variables. The fallback lets CI build this file without Azure.
